@@ -35,7 +35,8 @@ class InstallShGuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
     def test_purge_guard_rejects_dangerous_dirs(self):
-        for d in ["/", "/root", "/root/catmi", "/etc", "/home", "/opt"]:
+        for d in ["/", "/root", "/root/catmi", "/etc", "/etc/foo",
+                  "/usr/local/bin", "/home", "/opt"]:
             r = run_install(["--purge", "--yes"],
                             {"REMOTE_MCP_DIR": d})
             self.assertNotEqual(r.returncode, 0, d)

@@ -59,6 +59,8 @@ guard_install_dir() {
   case "$real" in
     /|/root|/root/catmi|/home|/etc|/usr|/usr/local|/var|/var/lib|/opt|/bin|/sbin|/lib|/lib64|/boot|/dev|/proc|/sys|/tmp|/srv|/mnt|/media)
       die "拒绝操作危险安装目录: ${real}（请把 REMOTE_MCP_DIR 设为专用子目录，如 /root/catmi/remote-mcp）" ;;
+    /etc/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/boot/*|/dev/*|/proc/*|/sys/*)
+      die "拒绝操作系统目录下的安装目录: ${real}（请设为专用子目录，如 /root/catmi/remote-mcp 或 /opt/remote-mcp）" ;;
   esac
   # 至少两级深度（/a/b），一级目录一律拒绝
   case "${real#/}" in
