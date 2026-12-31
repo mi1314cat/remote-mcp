@@ -15,7 +15,7 @@ import shutil, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SUPPORTED_PROTOCOLS = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
 SCOPES = ["view", "logs", "fs_read", "fs_write", "exec_readonly", "exec",

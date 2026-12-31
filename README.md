@@ -104,4 +104,5 @@ python3 -m unittest discover -s tests -v
 - OAuth 未做（ChatGPT 网页版直连需要），现为静态 Bearer 钥匙。
 - 审计无轮转；限流为内存计数，重启清零。
 
+版本 1.0.1：安装脚本健壮性修复（purge 路径护栏、素材分片 sha256 完整性校验、端口占用预检、更新失败自动回滚、--status 失败非零退出、健康检查按 BIND 探测、use_sudo 按 sudo 存在写）。
 版本 1.0.0：由内部原型 2.1.4（无缝视差版）正式化。
