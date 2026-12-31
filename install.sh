@@ -69,9 +69,29 @@ fetch_asset() {  # 高清素材: 本地二进制优先，GitHub 上以 base64 �
     cp "${SCRIPT_DIR}/assets/${f}" "$dst" || die "复制素材 ${f} 失败"
   elif [ -f "${SCRIPT_DIR}/assets-b64/${f}.b64" ]; then
     base64 -d "${SCRIPT_DIR}/assets-b64/${f}.b64" > "$dst" || die "解码素材 ${f} 失败"
+  elif [ -f "${SCRIPT_DIR}/assets-b64/${f}.b64.part01" ]; then
+    cat "${SCRIPT_DIR}/assets-b64/${f}.b64".part* | base64 -d > "$dst" \
+      || die "解码素材 ${f} 失败"
   else
-    curl -fsSL "${REPO_RAW}/assets-b64/${f}.b64" | base64 -d > "$dst" \
-      || die "下载素材 ${f} 失败（检查网络/GitHub 连通）"
+    # 大素材在 GitHub 上分片存放（.b64.part01 起），逐片下载拼接解码
+    local tmp="${dst}.b64tmp" i=1 part got=0
+    : > "$tmp"
+    while :; do
+      part=$(printf '%s.b64.part%02d' "$f" "$i")
+      if curl -fsSL "${REPO_RAW}/assets-b64/${part}" >> "$tmp" 2>/dev/null; then
+        got=1; i=$((i+1))
+      else
+        break
+      fi
+    done
+    if [ "$got" = 1 ]; then
+      base64 -d "$tmp" > "$dst" || { rm -f "$tmp"; die "解码素材 ${f} 失败"; }
+      rm -f "$tmp"
+    else
+      rm -f "$tmp"
+      curl -fsSL "${REPO_RAW}/assets-b64/${f}.b64" | base64 -d > "$dst" \
+        || die "下载素材 ${f} 失败（检查网络/GitHub 连通）"
+    fi
   fi
   [ -s "$dst" ] || die "素材 ${f} 为空，安装中止"
 }
