@@ -73,3 +73,5 @@ unix_users=root/muse/mcp-ro（安装脚本建 muse 与 mcp-ro 并配
 `assets/` 高清原图原视频禁止二次压缩；install.sh 安装/更新原样同步，
 不覆盖 config/钥匙/审计。桌面海报主画面、手机视频淡入为既定行为，
 改动须先实测清晰度。
+
+1.0.4：nodes_view 开关（默认关）控制 node_links 工具，服务端扫描 config.node_link_dirs（默认 /root/catmi）下 links/share/node 的 .txt，只返回修复格式的节点链接与监听标注，审计不记链接内容；journal_tail 服务身份只读 service_allowlist 日志。

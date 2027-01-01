@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# remote-mcp 一键安装 / 管理（版本 1.0.3）
+# remote-mcp 一键安装 / 管理（版本 1.0.4）
 # 一键安装（复制粘贴一条命令）:
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/install.sh)
 # 首次安装会让用户选择监听方式：仅本机 127.0.0.1（推荐，反代域名/隧道接入）
@@ -22,7 +22,7 @@ BIND_SET="${REMOTE_MCP_BIND:+1}"
 SERVICE="${REMOTE_MCP_SERVICE:-remote-mcp}"
 REPO_RAW="${REMOTE_MCP_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/remote-mcp/main}"
 # bin 代码完整性：发布时回填 bin/remote_mcp.py 的 sha256，拉取后强制校验
-BIN_SHA256="f1301ff06396a8b0500aa2d52a4befa58ec61882dde55463109bdaa995604b09"
+BIN_SHA256="aef50ee149eb60fa531a164c905cf17b9a7d5a1ae187e935bd29a006bb82fe7e"
 YES=0
 CMD=""
 

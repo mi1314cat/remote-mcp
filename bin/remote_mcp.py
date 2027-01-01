@@ -13,18 +13,20 @@ next call without rotating the key or restarting the service.
 import argparse, base64, hashlib, hmac, json, os, platform, pwd, re, secrets, select, tempfile
 import shutil, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 SUPPORTED_PROTOCOLS = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
 SCOPES = ["view", "logs", "fs_read", "fs_write", "exec_readonly", "exec",
-          "exec_shell", "service_restart", "upload", "download", "sensitive_view"]
+          "exec_shell", "service_restart", "upload", "download",
+          "nodes_view", "sensitive_view"]
 SCOPE_LABELS = {
     "view": "查看状态", "logs": "看日志", "fs_read": "读文件",
     "fs_write": "写文件", "exec_readonly": "只读命令", "exec": "执行命令",
     "exec_shell": "Shell模式", "service_restart": "重启服务",
-    "upload": "上传", "download": "下载", "sensitive_view": "看敏感配置",
+    "upload": "上传", "download": "下载", "nodes_view": "查看节点链接",
+    "sensitive_view": "看敏感配置",
 }
 # Role ceiling: even if a scope switch is on, a role can never exceed this.
 ROLE_CEILING = {
@@ -40,17 +42,17 @@ PRESETS = {
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 1,
                             "exec_readonly": 1, "exec": 1, "exec_shell": 0,
                             "service_restart": 0, "upload": 1, "download": 1,
-                            "sensitive_view": 0}},
+                            "nodes_view": 0, "sensitive_view": 0}},
     "readonly": {"label": "只读观察", "role": "readonly",
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 0,
                             "exec_readonly": 1, "exec": 0, "exec_shell": 0,
                             "service_restart": 0, "upload": 0, "download": 0,
-                            "sensitive_view": 0}},
+                            "nodes_view": 0, "sensitive_view": 0}},
     "viewonly": {"label": "仅查看",   "role": "readonly",
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 0,
                             "exec_readonly": 0, "exec": 0, "exec_shell": 0,
                             "service_restart": 0, "upload": 0, "download": 0,
-                            "sensitive_view": 0}},
+                            "nodes_view": 0, "sensitive_view": 0}},
 }
 
 TOOL_SCOPE = {
@@ -60,11 +62,11 @@ TOOL_SCOPE = {
     "exec_readonly": "exec_readonly", "exec": "exec",
     "fs_write": "fs_write", "fs_edit": "fs_write",
     "upload": "upload", "download": "download",
-    "service_restart": "service_restart",
+    "service_restart": "service_restart", "node_links": "nodes_view",
 }
 READONLY_TOOLS = {"health", "sys_info", "security_rules", "service_status",
                   "proc_list", "net_listen", "journal_tail", "fs_list",
-                  "fs_read", "exec_readonly"}
+                  "fs_read", "exec_readonly", "node_links"}
 
 # Blacklist: blocked for every role, including root. NOTE: this only
 # prevents accidental damage (防误操作) -- a root key is full root and can
@@ -117,11 +119,141 @@ def sha256_hex(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+LINK_REDACT_RE = re.compile(
+    r"(?i)\b(?:vless|vmess|trojan|hysteria2|hy2|tuic|ss|ssr|anytls)://\S+")
+
+
 def redact(text):
-    text = PEM_RE.sub("***REDACTED PRIVATE KEY***", str(text))
+    text = LINK_REDACT_RE.sub("<node-link-redacted>", str(text))
+    text = PEM_RE.sub("***REDACTED PRIVATE KEY***", text)
     text = BEARER_RE.sub("Bearer ***REDACTED***", text)
     text = KEY_SHAPE_RE.sub("rmcp_***REDACTED***", text)
     return REDACT_RE.sub(r"\1***REDACTED***", text)
+
+
+# ---- node_links: controlled read of generated share-link files ----
+# The service (root) scans only link-ish .txt files under configured dirs
+# and returns extracted links + metadata. This is deliberately NOT a file
+# read: no other file content leaves, and the nodes_view scope (default
+# off) gates it per key. Audit records the call, never the links.
+NODE_SCHEMES = ("vless", "vmess", "trojan", "hysteria2", "hy2", "tuic",
+                "ss", "ssr", "anytls")
+NODE_LINK_RE = re.compile(
+    r"(?:" + "|".join(NODE_SCHEMES) + r")://[^\s<>\"']+", re.I)
+AUDIT_LINK_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(NODE_SCHEMES) + r")://\S+")
+
+
+def _listening_ports():
+    """Local TCP LISTEN + UDP bound ports from /proc/net (no ss needed)."""
+    ports = set()
+    for proto in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            with open("/proc/net/" + proto) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    local, remote, state = parts[1], parts[2], parts[3]
+                    try:
+                        port = int(local.rsplit(":", 1)[1], 16)
+                        rport = int(remote.rsplit(":", 1)[1], 16)
+                    except (ValueError, IndexError):
+                        continue
+                    if proto.startswith("tcp") and state == "0A":
+                        ports.add(port)
+                    elif proto.startswith("udp") and rport == 0:
+                        ports.add(port)
+        except OSError:
+            continue
+    return ports
+
+
+def _encode_userinfo(userinfo):
+    """Percent-encode auth special chars (=, @, #, /, spaces, extra :).
+    Unquote first so already-encoded values are not double-encoded; the
+    client percent-decodes and recovers the original password."""
+    if ":" in userinfo:
+        user, _, pw = userinfo.partition(":")
+        return (quote(unquote(user), safe="-._~!$&'()*+,;") + ":" +
+                quote(unquote(pw), safe="-._~!$&'()*+,;"))
+    return quote(unquote(userinfo), safe="-._~!$&'()*+,;")
+
+
+def fix_node_link(raw):
+    """Repair common generator bugs without changing password semantics:
+    auth percent-encoding, IPv6 brackets, && / empty query params.
+    Returns (fixed_link, {protocol, name, host, port}) or None."""
+    raw = raw.strip().rstrip(",;，。）】>")
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://(.*)$", raw, re.S)
+    if not m or m.group(1).lower() not in NODE_SCHEMES:
+        return None
+    scheme, rest = m.group(1).lower(), m.group(2)
+    fragment = ""
+    if "#" in rest:
+        rest, fragment = rest.split("#", 1)
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    authority, slash, path = rest.partition("/")
+    path = slash + path if slash else ""
+    name = unquote(fragment).strip()
+    host, port = "", None
+    # vmess / legacy ss bodies are whole-link base64, not userinfo@host:
+    # touching them (e.g. encoding '=') would corrupt the link.
+    opaque = scheme == "vmess" or (scheme in ("ss", "ssr") and "@" not in authority)
+    if opaque:
+        if scheme == "vmess":
+            try:
+                pad = "=" * (-len(authority) % 4)
+                doc = json.loads(base64.b64decode(authority + pad))
+                name = name or str(doc.get("ps") or "")
+                host = str(doc.get("add") or "")
+                port = int(doc["port"]) if str(doc.get("port", "")).isdigit() else None
+            except Exception:
+                pass
+        fixed_authority = authority
+    else:
+        userinfo, at, hostport = authority.rpartition("@")
+        if not at:
+            userinfo, hostport = "", authority
+        if hostport.startswith("["):
+            end = hostport.find("]")
+            host = hostport[1:end] if end > 0 else hostport.strip("[]")
+            tail = hostport[end + 1:] if end > 0 else ""
+            port = int(tail[1:]) if tail.startswith(":") and tail[1:].isdigit() else None
+            host_disp = "[" + host + "]"
+        elif hostport.count(":") >= 2:
+            # Bare IPv6 (generator forgot brackets): last :digits is port.
+            h, _, p = hostport.rpartition(":")
+            if p.isdigit():
+                host, port = h, int(p)
+            else:
+                host = hostport
+            host_disp = "[" + host + "]"
+        elif ":" in hostport:
+            host, _, p = hostport.rpartition(":")
+            port = int(p) if p.isdigit() else None
+            host_disp = host
+        else:
+            host, host_disp = hostport, hostport
+        fixed_authority = ((_encode_userinfo(userinfo) + "@") if userinfo else "") \
+            + host_disp + ((":" + str(port)) if port else "")
+    params = []
+    for pair in query.split("&"):
+        if not pair:
+            continue  # collapses && and trailing &
+        k, eq, v = pair.partition("=")
+        if not k or (eq and v == ""):
+            continue  # empty parameter
+        params.append(pair.replace(" ", "%20"))
+    fixed = scheme + "://" + fixed_authority + path
+    if params:
+        fixed += "?" + "&".join(params)
+    if fragment:
+        fixed += "#" + fragment.replace(" ", "%20")
+    return fixed, {"protocol": scheme, "name": name, "host": host, "port": port}
 
 
 def hash_password(password):
@@ -175,6 +307,7 @@ def default_config(admin_password):
         "admin_password_hash": hash_password(admin_password),
         "public_base_url": "",
         "allowed_roots": ["/home"],
+        "node_link_dirs": ["/root/catmi"],
         "trust_proxy": False,
         "service_allowlist": ["remote-mcp"],
         "unix_users": {"root": "root", "user": "muse", "readonly": "mcp-ro"},
@@ -279,13 +412,13 @@ class Server:
             if k in ("content", "data_base64"):
                 summary[k] = f"<{len(str(v))} chars>"
             else:
-                summary[k] = redact(str(v))[:300]
+                summary[k] = AUDIT_LINK_RE.sub("<node-link-redacted>", redact(str(v)))[:300]
         entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                  "key": key.get("name") if key else None,
                  "owner": key.get("owner") if key else None,
                  "role": key.get("role") if key else None,
                  "tool": tool, "params": summary, "ok": ok,
-                 "detail": redact(str(detail))[:300],
+                 "detail": AUDIT_LINK_RE.sub("<node-link-redacted>", redact(str(detail)))[:300],
                  "exit_code": exit_code, "ms": ms}
         path = cfg.get("audit_log", "audit.jsonl")
         if not os.path.isabs(path):
@@ -387,12 +520,12 @@ class Server:
             # use_sudo on + role explicitly mapped to root by the admin
             # (dev/test mock) runs as-is; production installs map muse/mcp-ro.
 
-    def run_argv(self, cfg, key, argv, timeout=30):
+    def run_argv(self, cfg, key, argv, timeout=30, as_service=False):
         try:
             timeout = max(1, min(int(timeout), 120))
         except (TypeError, ValueError):
             raise ToolError("timeout must be an integer")
-        full = self.identity_prefix(cfg, key) + argv
+        full = ([] if as_service else self.identity_prefix(cfg, key)) + argv
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": "/nonexistent", "LANG": "C.UTF-8"}
         out_f = tempfile.TemporaryFile()
@@ -463,12 +596,65 @@ class Server:
             pass
         return info
 
+    def allowed_roots_info(self, cfg):
+        """Each allowed root annotated with whether the normal-role unix
+        user can actually read it (permission bits + ancestors), so the
+        panel/agent display matches real capability."""
+        user = cfg.get("unix_users", {}).get("user", "muse")
+        try:
+            pw = pwd.getpwnam(user)
+            uid, gids = pw.pw_uid, set(os.getgrouplist(user, pw.pw_gid))
+        except (KeyError, OSError):
+            uid, gids = None, set()
+        cfg_dir = os.path.dirname(os.path.abspath(self.config.path))
+        out = []
+        for root in cfg.get("allowed_roots", []) or []:
+            real = os.path.realpath(str(root))
+            readable, note = False, ""
+            if uid is None:
+                note = f"普通档用户 {user} 不存在"
+            elif not os.path.isdir(real):
+                note = "目录不存在"
+            else:
+                readable = True
+                chain, cur = [], real
+                while True:
+                    chain.append(cur)
+                    if cur == os.sep:
+                        break
+                    cur = os.path.dirname(cur)
+                for d in chain:
+                    try:
+                        st = os.stat(d)
+                    except OSError:
+                        readable = False
+                        break
+                    need = 0o5 if d == real else 0o1  # r-x on root, x above
+                    if st.st_uid == uid:
+                        bits = (st.st_mode >> 6) & 7
+                    elif st.st_gid in gids:
+                        bits = (st.st_mode >> 3) & 7
+                    else:
+                        bits = st.st_mode & 7
+                    if bits & need != need:
+                        readable = False
+                        break
+                if not readable:
+                    note = f"普通档（{user}）实际读不了"
+            if real == cfg_dir or cfg_dir.startswith(real + os.sep):
+                note = (note + "；" if note else "") + \
+                    "含安装目录，安装目录对所有档硬拒绝"
+            out.append({"path": str(root), "user_readable": readable,
+                        "note": note})
+        return out
+
     def tool_security_rules(self, cfg, key, args):
         return {"key": key.get("name"), "owner": key.get("owner"),
                 "role": key.get("role"), "role_label": ROLE_LABELS.get(key.get("role")),
                 "unix_user": cfg.get("unix_users", {}).get(key.get("role")),
                 "scopes": effective_scopes(key),
                 "allowed_roots": cfg.get("allowed_roots"),
+                "allowed_roots_info": self.allowed_roots_info(cfg),
                 "service_allowlist": cfg.get("service_allowlist"),
                 "readonly_commands": sorted(READONLY_COMMANDS)}
 
@@ -502,14 +688,90 @@ class Server:
         return {"unit": unit, "restarted": r["exit_code"] == 0, **r}
 
     def tool_journal_tail(self, cfg, key, args):
+        # Service identity on purpose: the role user (muse) is not in the
+        # journal group, and adding it would expose the whole machine log.
+        # Fixed argv, allowlisted unit only, capped lines, no -f, redacted.
         unit = self._unit(cfg, args)
-        lines = max(1, min(int(args.get("lines", 50)), 500))
+        try:
+            lines = max(1, min(int(args.get("lines", 50)), 500))
+        except (TypeError, ValueError):
+            raise ToolError("lines must be an integer")
         if not shutil.which("journalctl"):
             return {"unit": unit, "available": False, "note": "journalctl not present"}
         r = self.run_argv(cfg, key, ["journalctl", "-u", unit, "-n", str(lines),
-                                     "--no-pager", "-o", "short-iso"])
+                                     "--no-pager", "-o", "short-iso"],
+                          as_service=True)
         r["stdout"] = redact(r["stdout"])
+        r["stderr"] = redact(r["stderr"])
         return {"unit": unit, "available": True, **r}
+
+    def tool_node_links(self, cfg, key, args):
+        """Extract share links from generated link files as the service
+        identity. Scope-gated (nodes_view, default off); returns links +
+        metadata only, never other file content."""
+        dirs = cfg.get("node_link_dirs") or ["/root/catmi"]
+        if not isinstance(dirs, list):
+            dirs = ["/root/catmi"]
+        listening = _listening_ports()
+        nodes, seen, scanned = [], set(), 0
+        for base in dirs:
+            if not isinstance(base, str) or not os.path.isdir(base):
+                continue
+            base_real = os.path.realpath(base)
+            cfg_dir = os.path.dirname(os.path.abspath(self.config.path))
+            if base_real in ("/", cfg_dir):
+                continue
+            for root, subdirs, files in os.walk(base_real):
+                depth = root[len(base_real):].count(os.sep)
+                subdirs[:] = [d for d in subdirs
+                              if depth < 3 and not os.path.islink(os.path.join(root, d))
+                              and ".bak" not in d]
+                for fn in sorted(files):
+                    low = fn.lower()
+                    # match links/share/node in filename OR any dir
+                    # component under the scan base (kernels use both)
+                    rel = os.path.relpath(os.path.join(root, fn), base_real)
+                    if any(t in low for t in ("token", "secret", "password")):
+                        continue
+                    if not low.endswith(".txt") or not any(
+                            t in part.lower()
+                            for part in rel.split(os.sep)
+                            for t in ("links", "share", "node")):
+                        continue
+                    if scanned >= 200 or len(nodes) >= 200:
+                        break
+                    fpath = os.path.join(root, fn)
+                    if os.path.islink(fpath) or self._hard_denied(
+                            cfg, os.path.realpath(fpath)):
+                        continue
+                    try:
+                        if os.path.getsize(fpath) > 256 * 1024:
+                            continue
+                        with open(fpath, "r", encoding="utf-8",
+                                  errors="replace") as f:
+                            text = f.read(256 * 1024)
+                    except OSError:
+                        continue
+                    scanned += 1
+                    for raw in NODE_LINK_RE.findall(text):
+                        parsed = fix_node_link(raw)
+                        if not parsed:
+                            continue
+                        link, meta = parsed
+                        if link in seen:
+                            continue
+                        seen.add(link)
+                        port = meta["port"]
+                        nodes.append({
+                            **meta, "link": link,
+                            "listening": bool(port and port in listening),
+                            "source": fn})
+        nodes.sort(key=lambda n: (not n["listening"], n["protocol"],
+                                  n["name"], n["port"] or 0))
+        return {"nodes": nodes, "count": len(nodes),
+                "listening_count": sum(1 for n in nodes if n["listening"]),
+                "scanned_files": scanned,
+                "note": "listening=false 的链接当前未监听，可能已过期/未启用"}
 
     def tool_proc_list(self, cfg, key, args):
         limit = max(1, min(int(args.get("limit", 30)), 200))
@@ -768,6 +1030,8 @@ class Server:
                     self._unit(cfg, {"unit": u})  # allowlist + ssh block
             return [cmd] + rest
         if cmd == "journalctl":
+            if not effective_scopes(key).get("logs"):
+                raise ToolError("journalctl readonly: logs scope required (use journal_tail)")
             units, i = [], 0
             while i < len(rest):
                 a = rest[i]
@@ -890,6 +1154,7 @@ TOOL_DEFS = [
     ("upload", "上传文件 base64，原子落盘", {"path": "string", "data_base64": "string"}),
     ("download", "下载文件 base64 + sha256", {"path": "string"}),
     ("service_restart", "重启白名单服务", {"unit": "string"}),
+    ("node_links", "节点链接：列出各内核已生成链接（协议/端口/是否监听，格式已修复）", {}),
 ]
 
 
@@ -1031,6 +1296,7 @@ color:#ffc4c4;border-radius:12px;padding:10px 12px;font-size:13px;margin-top:14p
 
 <main id="app" style="display:none">
 <div class="card"><b>总览</b><div id="overview" class="mut" style="margin-top:6px"></div>
+<p class="mut">「查看节点链接」默认关：开启后该钥匙可取全部节点链接（只给链接本身，不开放文件读取）；「看日志」只看服务白名单内的日志并脱敏。两者关掉立即失效，审计记录谁何时取了链接/看了哪个服务日志，不记录链接和日志内容。</p>
 <p class="mut">开关改完立即生效：对方下一次调用就按新权限走，不用换钥匙、不用重启。关掉「执行命令」，对方还能查看等只读功能。</p>
 <p class="mut">钥匙只存哈希、明文只在创建/轮换时显示一次（和各家 API Key 一样，面板里也找不回）；改权限开关不换钥匙、立即生效。给 Agent 接入：新建钥匙时复制带真实钥匙的完整配置；已有钥匙点「轮换并复制配置」会生成新钥匙（旧的立即失效）并复制完整配置。配置地址跟随你进入面板的方式：域名进就是域名版，IP+端口进就是 IP 版。</p></div>
 <div class="card"><h2>新建钥匙</h2>
@@ -1215,7 +1481,7 @@ say.textContent='唔…对不上，再试一次？';MascotBG.say('唔…对不�
 async function load(){S=await api('/panel/api/state');show(true);
 document.getElementById('ver').textContent='v'+S.version+' · 管理员 '+S.admin_username;
 document.getElementById('overview').textContent=
-`钥匙 ${S.keys.length} 把（启用 ${S.keys.filter(k=>k.enabled).length}）· 接入地址 ${S.mcp_url} · 允许目录 ${(S.allowed_roots||[]).join(', ')} · 服务白名单 ${(S.service_allowlist||[]).join(', ')}`;
+`钥匙 ${S.keys.length} 把（启用 ${S.keys.filter(k=>k.enabled).length}）· 接入地址 ${S.mcp_url} · 允许目录 ${(S.allowed_roots_info||[]).map(r=>r.path+(r.user_readable?'（普通档可读）':'（普通档不可读）')+(r.note?'['+r.note+']':'')).join(', ')} · 服务白名单 ${(S.service_allowlist||[]).join(', ')}`;
 let sel=document.getElementById('kpreset');sel.innerHTML='';
 for(let k in S.presets){let o=document.createElement('option');o.value=k;
 o.textContent=S.presets[k].label+'（'+S.role_labels[S.presets[k].role]+'）';sel.appendChild(o)}
@@ -1455,6 +1721,7 @@ def make_handler(srv):
                     "admin_username": cfg.get("admin_username", "admin"),
                     "mcp_url": public_base_url(cfg, self.headers) + "/mcp",
                     "allowed_roots": cfg.get("allowed_roots"),
+                    "allowed_roots_info": srv.allowed_roots_info(cfg),
                     "service_allowlist": cfg.get("service_allowlist")})
             return self.send_json(404, {"error": "not found"})
 
