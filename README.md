@@ -27,7 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/in
 
 可覆盖（环境变量，全部可改不硬编码）：
 `REMOTE_MCP_DIR` 安装目录、`REMOTE_MCP_PORT` 端口（默认 8798）、
-`REMOTE_MCP_BIND` 监听（默认 0.0.0.0，只走隧道时改 127.0.0.1）、
+`REMOTE_MCP_BIND` 监听（首次安装交互选择：仅本机 127.0.0.1 推荐/全部网卡 0.0.0.0；设了环境变量或 --yes 则跳过选择）、
 `REMOTE_MCP_SERVICE` 服务名。
 
 > 提醒：默认明文 HTTP。正式长期用请绑域名走隧道/HTTPS，
@@ -104,5 +104,6 @@ python3 -m unittest discover -s tests -v
 - OAuth 未做（ChatGPT 网页版直连需要），现为静态 Bearer 钥匙。
 - 审计无轮转；限流为内存计数，重启清零。
 
+版本 1.0.2：首次安装交互选择监听方式（仅本机/全部网卡），回环模式下装完提示反代域名且接入配置用域名占位。
 版本 1.0.1：安装脚本健壮性修复（purge 路径护栏、素材分片 sha256 完整性校验、端口占用预检、更新失败自动回滚、--status 失败非零退出、健康检查按 BIND 探测、use_sudo 按 sudo 存在写）。
 版本 1.0.0：由内部原型 2.1.4（无缝视差版）正式化。

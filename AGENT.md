@@ -10,7 +10,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/in
 已安装进菜单（更新保留 config/钥匙/审计、状态、重启、卸载保留、
 purge 全删二次确认）。未知命令退出 2。
 环境变量覆盖：`REMOTE_MCP_DIR/PORT/BIND/SERVICE/REPO_RAW`，
-默认 `/root/catmi/remote-mcp`、8798、0.0.0.0、`remote-mcp`。
+默认 `/root/catmi/remote-mcp`、8798、`remote-mcp`；监听首次安装交互选择（仅本机 127.0.0.1 推荐/全部网卡 0.0.0.0）。
 
 ## 入口
 
@@ -19,7 +19,7 @@ purge 全删二次确认）。未知命令退出 2。
 - 面板：`GET /`，管理员账号+密码登录（Cookie 会话，默认 12h），
   与 Agent 钥匙分离；右上角退出登录。
 - 探活：`GET /healthz` 无鉴权，只回 `{ok, version}`。
-- 默认绑 `0.0.0.0:8798`，config 可改；正式用走域名隧道/HTTPS。
+- 监听安装时选择：仅本机 `127.0.0.1:8798`（推荐，反代/隧道接入）或全部网卡 `0.0.0.0:8798`（公网直连）；config 可改。
 
 ## 协议
 

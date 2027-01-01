@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# remote-mcp 一键安装 / 管理（版本 1.0.1）
+# remote-mcp 一键安装 / 管理（版本 1.0.2）
 # 一键安装（复制粘贴一条命令）:
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/install.sh)
-# 已安装时再跑同一条命令进管理菜单（更新/状态/卸载保留/purge 全删）。
+# 首次安装会让用户选择监听方式：仅本机 127.0.0.1（推荐，反代域名/隧道接入）
+# 或全部网卡 0.0.0.0（公网直连）。已安装时再跑同一条命令进管理菜单。
 # 非交互: bash install.sh --install|--update|--status|--uninstall|--purge --yes
 # 可覆盖环境变量:
 #   REMOTE_MCP_DIR=/root/catmi/remote-mcp   安装目录
 #   REMOTE_MCP_PORT=8798                    端口
-#   REMOTE_MCP_BIND=0.0.0.0                 监听地址（只走隧道时改 127.0.0.1）
+#   REMOTE_MCP_BIND=127.0.0.1               监听地址（设了就跳过安装时选择）
 #   REMOTE_MCP_SERVICE=remote-mcp           systemd 服务名
 #   REMOTE_MCP_REPO_RAW=...                 源码 raw 地址（默认 GitHub main）
 # 未知命令退出码 2；任何一步失败立即停，不假成功。
@@ -17,6 +18,7 @@ set -u
 INSTALL_DIR="${REMOTE_MCP_DIR:-/root/catmi/remote-mcp}"
 PORT="${REMOTE_MCP_PORT:-8798}"
 BIND="${REMOTE_MCP_BIND:-0.0.0.0}"
+BIND_SET="${REMOTE_MCP_BIND:+1}"
 SERVICE="${REMOTE_MCP_SERVICE:-remote-mcp}"
 REPO_RAW="${REMOTE_MCP_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/remote-mcp/main}"
 YES=0
@@ -260,9 +262,36 @@ public_ip() {
 cfg_port() { cfg_get port "$PORT"; }
 cfg_bind() { cfg_get bind "$BIND"; }
 
+# 首次安装选监听方式：环境变量已指定、--yes 非交互、已有 config 时不问。
+# bash <(curl ...) 时 stdin 是终端；curl | bash 时改从 /dev/tty 读。
+choose_bind() {
+  [ -n "$BIND_SET" ] && return 0
+  [ "$YES" = "1" ] && return 0
+  [ -f "${INSTALL_DIR}/config.json" ] && return 0
+  local tty_in=""
+  if [ -t 0 ]; then tty_in="/dev/stdin"
+  elif (exec 3</dev/tty) 2>/dev/null; then tty_in="/dev/tty"
+  else return 0; fi
+  local ans=""
+  while true; do
+    echo "请选择监听方式（端口 ${PORT}）:"
+    echo "  1) 仅本机 127.0.0.1（推荐：反代域名/隧道接入，端口不开公网）"
+    echo "  2) 全部网卡 0.0.0.0（公网 IP:端口直连，明文 HTTP，仅测试）"
+    printf "请输入 1 或 2 [1]: "
+    IFS= read -r ans < "$tty_in" || ans=""
+    case "$ans" in
+      ""|1) BIND="127.0.0.1"; break ;;
+      2) BIND="0.0.0.0"; break ;;
+      *) echo "输入无效，请输入 1 或 2。" ;;
+    esac
+  done
+  echo "已选择监听 ${BIND}:${PORT}"
+}
+
 do_install() {
   need_root; check_env; guard_install_dir
   echo "== remote-mcp 一键安装 =="
+  choose_bind
   echo "安装目录 ${INSTALL_DIR}，端口 ${PORT}，监听 ${BIND}"
   # 已有 config 时以 config 的端口/监听为准再做占用预检
   if [ -f "${INSTALL_DIR}/config.json" ]; then
@@ -305,9 +334,14 @@ PY
     || die "服务启动失败，看日志: journalctl -u ${SERVICE} -n 50"
   health_check || die "健康检查失败，看日志: journalctl -u ${SERVICE} -n 50"
   local ip; ip="$(public_ip)"
+  local panel_url="http://${ip}:${PORT}/" mcp_url="http://${ip}:${PORT}/mcp"
+  if [ "$BIND" = "127.0.0.1" ]; then
+    panel_url="http://127.0.0.1:${PORT}/（仅本机，请用反代域名/隧道访问）"
+    mcp_url="https://你的域名/mcp"
+  fi
   echo
   echo "✅ remote-mcp 安装完成并已启动"
-  echo "面板地址: http://${ip}:${PORT}/"
+  echo "面板地址: ${panel_url}"
   if [ -n "$admin_pw" ]; then
     echo "面板账号: admin"
     echo "面板密码: ${admin_pw}   ← 只显示这一次，立刻保存"
@@ -318,7 +352,7 @@ PY
 {
   "mcpServers": {
     "remote-mcp-xiaobai": {
-      "url": "http://${ip}:${PORT}/mcp",
+      "url": "${mcp_url}",
       "headers": { "Authorization": "Bearer ${first_key}" }
     }
   }
@@ -327,7 +361,11 @@ EOF
   fi
   echo
   echo "下一步: 打开面板登录 → 按需新建钥匙（协同/只读预设）→ 面板里复制接入配置发给对应 Agent。"
-  echo "提醒: 现在是明文 HTTP，正式长期用请绑域名走隧道/HTTPS，不要裸公网长期暴露。"
+  if [ "$BIND" = "127.0.0.1" ]; then
+    echo "提醒: 当前仅监听本机，把域名反代/隧道指向 http://127.0.0.1:${PORT} 后，用 https://你的域名/ 打开面板；接入配置里的「你的域名」换成实际域名。"
+  else
+    echo "提醒: 现在是明文 HTTP 且公网可达，正式长期用请绑域名走隧道/HTTPS，不要裸公网长期暴露。"
+  fi
 }
 
 do_update() {
