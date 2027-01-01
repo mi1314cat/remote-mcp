@@ -75,3 +75,8 @@ unix_users=root/muse/mcp-ro（安装脚本建 muse 与 mcp-ro 并配
 改动须先实测清晰度。
 
 1.0.4：nodes_view 开关（默认关）控制 node_links 工具，服务端扫描 config.node_link_dirs（默认 /root/catmi）下 links/share/node 的 .txt，只返回修复格式的节点链接与监听标注，审计不记链接内容；journal_tail 服务身份只读 service_allowlist 日志。
+
+## 终端面板契约
+
+bin/rmcp_cli.py 为本地终端面板（软链 rmcp-panel）：status/passwd/keys/rotate/toggle，
+仅本地文件、不开端口，写操作备份 config+审计，永不回显钥匙明文（轮换只显示一次）。

@@ -190,6 +190,9 @@ sync_program() {
     die "BIN_SHA256 未回填，远程拉取拒绝安装未校验代码"
   fi
   chmod +x "${INSTALL_DIR}/bin/remote_mcp.py"
+  fetch "bin/rmcp_cli.py" "${INSTALL_DIR}/bin/rmcp_cli.py"
+  chmod +x "${INSTALL_DIR}/bin/rmcp_cli.py"
+  ln -sf "${INSTALL_DIR}/bin/rmcp_cli.py" /usr/local/bin/rmcp-panel 2>/dev/null || true
   # 高清登录素材原样同步，禁止二次压缩（压小全屏会糊）
   for f in whale.jpg dragon.jpg whale.mp4 dragon.mp4; do
     fetch_asset "$f"
