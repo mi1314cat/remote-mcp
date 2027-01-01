@@ -10,12 +10,12 @@ Permission model: key = agent identity. Scopes are re-read from the config
 file on every call, so toggling a switch in the panel takes effect on the
 next call without rotating the key or restarting the service.
 """
-import argparse, base64, hashlib, hmac, json, os, platform, re, secrets
+import argparse, base64, hashlib, hmac, json, os, platform, pwd, re, secrets, select, tempfile
 import shutil, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 SUPPORTED_PROTOCOLS = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
 SCOPES = ["view", "logs", "fs_read", "fs_write", "exec_readonly", "exec",
@@ -66,13 +66,16 @@ READONLY_TOOLS = {"health", "sys_info", "security_rules", "service_status",
                   "proc_list", "net_listen", "journal_tail", "fs_list",
                   "fs_read", "exec_readonly"}
 
-# Hard blacklist: blocked for every role, including root. Protects SSH access.
+# Blacklist: blocked for every role, including root. NOTE: this only
+# prevents accidental damage (防误操作) -- a root key is full root and can
+# always find another way; real protection is unix identity + scopes.
 BLACKLIST_PATTERNS = [
-    r"systemctl\s+(stop|disable|mask|kill)\s+.*\b(ssh|sshd)\b",
+    r"systemctl\s+(restart|stop|disable|mask|kill)\s+.*\b(ssh|sshd)(\.service|\.socket)?\b",
     r"service\s+(ssh|sshd)\s+(stop|restart)",
+    r"\b(kill|killall|pkill)\b[^|;&]*\bsshd\b",
     r"\bufw\b", r"\biptables\b", r"\bnft\b", r"\bfirewall-cmd\b",
     r"ip\s+(link\s+set|addr\s+(add|del)|route\s+(add|del))",
-    r"\b(useradd|usermod|userdel|groupadd|passwd|visudo|chpasswd)\b",
+    r"\b(useradd|adduser|usermod|userdel|groupadd|passwd|visudo|chpasswd)\b",
     r"sshd_config", r"\b(reboot|shutdown|poweroff|halt|init\s+0)\b",
     r"\bmkfs\b", r"dd\s+.*of=/dev/",
 ]
@@ -92,10 +95,19 @@ READONLY_PATH_COMMANDS = {"ls", "cat", "head", "tail", "wc", "stat", "file", "gr
 SHELL_META_RE = re.compile(r"[;|&`$<>\n\r]|\$\(|&&|\|\|")
 SENSITIVE_NAME_RE = re.compile(
     r"(^|/)(\.ssh|shadow|id_rsa|id_ed25519|id_ecdsa)(/|$)|"
-    r"\.(pem|key|p12)$|(token|credential|secret|password)", re.I)
+    r"(^|/)\.env(\.|$)|(^|/)auth\.json$|"
+    r"\.(pem|key|p12)(\.|$)|(token|credential|secret|password)", re.I)
 REDACT_RE = re.compile(
     r"(?i)((?:password|passwd|token|secret|api[_-]?key|authorization|private[_-]?key)"
-    r"\s*[:=]\s*)(\S+)")
+    r"\"?\s*[:=]\s*\"?)\S+")
+BEARER_RE = re.compile(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+")
+KEY_SHAPE_RE = re.compile(r"rmcp_[A-Za-z0-9_-]{8,}")
+PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
+INTERPRETER_RE = re.compile(
+    r"^(bash|sh|zsh|dash|ksh|mksh|fish|python[0-9.]*|perl|ruby|node|deno|"
+    r"php|lua[0-9.]*|tclsh|env|busybox|xargs)$")
+MAX_BODY = 1024 * 1024          # ordinary JSON bodies
+MAX_UPLOAD_BODY = 16 * 1024 * 1024  # MCP envelope carrying base64 upload
 
 MAX_OUTPUT = 200_000
 MAX_FILE = 10 * 1024 * 1024
@@ -106,7 +118,31 @@ def sha256_hex(text):
 
 
 def redact(text):
+    text = PEM_RE.sub("***REDACTED PRIVATE KEY***", str(text))
+    text = BEARER_RE.sub("Bearer ***REDACTED***", text)
+    text = KEY_SHAPE_RE.sub("rmcp_***REDACTED***", text)
     return REDACT_RE.sub(r"\1***REDACTED***", text)
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
+    return "pbkdf2_sha256$200000$%s$%s" % (
+        base64.b64encode(salt).decode(), base64.b64encode(dk).decode())
+
+
+def verify_password(password, stored):
+    """pbkdf2 format, with legacy unsalted sha256 accepted (caller rehashes)."""
+    stored = str(stored or "")
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, rounds, salt_b64, hash_b64 = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode(),
+                                     base64.b64decode(salt_b64), int(rounds))
+            return hmac.compare_digest(base64.b64encode(dk).decode(), hash_b64)
+        except Exception:
+            return False
+    return hmac.compare_digest(sha256_hex(password), stored)
 
 
 class Config:
@@ -124,7 +160,8 @@ class Config:
     def save(self, cfg):
         with self.lock:
             tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
@@ -135,9 +172,10 @@ def default_config(admin_password):
         "bind": "0.0.0.0", "port": 8798,
         "admin_username": "admin",
         "session_ttl_hours": 12,
-        "admin_password_hash": sha256_hex(admin_password),
+        "admin_password_hash": hash_password(admin_password),
         "public_base_url": "",
-        "allowed_roots": ["/root/catmi", "/home"],
+        "allowed_roots": ["/home"],
+        "trust_proxy": False,
         "service_allowlist": ["remote-mcp"],
         "unix_users": {"root": "root", "user": "muse", "readonly": "mcp-ro"},
         "use_sudo": True,
@@ -159,11 +197,26 @@ def public_base_url(cfg, headers):
     explicit = str(cfg.get("public_base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
-    host = (headers.get("X-Forwarded-Host") or headers.get("Host") or "").split(",")[0].strip()
-    proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    # Forwarded headers are only trusted behind a known reverse proxy
+    # (config trust_proxy=true); otherwise any client could poison the
+    # copied client config with an attacker domain.
+    trust = bool(cfg.get("trust_proxy"))
+    host = ((headers.get("X-Forwarded-Host") if trust else None)
+            or headers.get("Host") or "").split(",")[0].strip()
+    proto = ((headers.get("X-Forwarded-Proto") if trust else None)
+             or "").split(",")[0].strip().lower()
     if proto not in ("http", "https"):
         proto = "https" if host and not re.match(r"^(\d+\.\d+\.\d+\.\d+|localhost|\[)", host) else "http"
     return f"{proto}://{host}" if host else ""
+
+
+def request_is_https(cfg, headers):
+    if cfg.get("https") or cfg.get("cookie_secure"):
+        return True
+    if str(cfg.get("public_base_url") or "").startswith("https://"):
+        return True
+    return bool(cfg.get("trust_proxy")) and \
+        (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https"
 
 
 def client_config(cfg, headers, key_name, plain_key=None):
@@ -174,8 +227,9 @@ def client_config(cfg, headers, key_name, plain_key=None):
     tok = plain_key or "<你的钥匙>"
     config = {"mcpServers": {f"remote-mcp-{slug}": {
         "url": url, "headers": {"Authorization": "Bearer " + tok}}}}
-    curl = ("curl -s " + url + " -H 'Content-Type: application/json' "
-            "-H 'Authorization: Bearer " + tok + "' "
+    import shlex
+    curl = ("curl -s " + shlex.quote(url) + " -H 'Content-Type: application/json' "
+            "-H " + shlex.quote("Authorization: Bearer " + tok) + " "
             "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'")
     return config, curl, url
 
@@ -190,6 +244,9 @@ class Server:
         self.sessions = {}          # panel session token -> expiry
         self.rate = {}              # key id -> [timestamps]
         self.rate_lock = threading.Lock()
+        self.login_fails = {}       # ip -> [fail timestamps]
+        self.login_lock = threading.Lock()
+        self.tool_sem = threading.BoundedSemaphore(8)  # concurrent tool cap
 
     # ---------- auth / permission ----------
     def authenticate(self, cfg, auth_header):
@@ -234,17 +291,59 @@ class Server:
         if not os.path.isabs(path):
             path = os.path.join(os.path.dirname(os.path.abspath(self.config.path)), path)
         try:
-            with open(path, "a", encoding="utf-8") as f:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
             pass
         return entry
 
     # ---------- path safety ----------
+    def _hard_denied(self, cfg, real):
+        """Install dir / config / audit / program / backups: denied for every
+        role and scope, however allowed_roots is configured. An allowed root
+        explicitly placed *inside* the config dir (dev/test layouts) still
+        works for its own subtree, but config/audit/bin/assets/.bak under
+        the config dir are always denied."""
+        cfg_dir = os.path.dirname(os.path.abspath(self.config.path))
+        cfg_file = os.path.realpath(self.config.path)
+        audit = cfg.get("audit_log", "audit.jsonl")
+        audit_file = os.path.realpath(audit if os.path.isabs(audit)
+                                      else os.path.join(cfg_dir, audit))
+        prog = os.path.realpath(__file__)
+        if real in (cfg_file, audit_file, prog):
+            return True
+        parts = real.split(os.sep)
+        if any(".bak" in part for part in parts):
+            return True
+        for sub in ("bin", "assets"):
+            d = os.path.join(cfg_dir, sub)
+            if real == d or real.startswith(d + os.sep):
+                return True
+        prog_dir = os.path.dirname(prog)
+        if real == prog_dir or real.startswith(prog_dir + os.sep):
+            # program dir (…/bin) itself; parent handled by cfg_dir rule
+            if os.path.basename(prog_dir) == "bin":
+                return True
+        if real == cfg_dir or real.startswith(cfg_dir + os.sep):
+            roots = [os.path.realpath(r) for r in cfg.get("allowed_roots", [])]
+            explicit_sub = [r for r in roots
+                            if r != cfg_dir and r.startswith(cfg_dir + os.sep)]
+            if not any(real == r or real.startswith(r + os.sep)
+                       for r in explicit_sub):
+                return True
+        return False
+
     def resolve_path(self, cfg, key, path, write=False):
         if not path or not isinstance(path, str):
             raise ToolError("path required")
         real = os.path.realpath(path)
+        if self._hard_denied(cfg, real):
+            raise ToolError("path denied: install dir / config / audit / program / backup")
         roots = [os.path.realpath(r) for r in cfg.get("allowed_roots", [])]
         if not any(real == r or real.startswith(r + os.sep) for r in roots):
             raise ToolError(f"path outside allowed roots: {path}")
@@ -253,29 +352,70 @@ class Server:
                 raise ToolError("sensitive path denied (needs sensitive_view scope)")
         return real
 
+    def _role_user(self, cfg, key):
+        return cfg.get("unix_users", {}).get(key.get("role", "readonly"))
+
+    def _can_drop(self, cfg, key):
+        user = self._role_user(cfg, key)
+        return bool(cfg.get("use_sudo") and user and user != "root"
+                    and hasattr(os, "geteuid") and os.geteuid() == 0)
+
     def identity_prefix(self, cfg, key):
         """Map role -> real unix user when deployed with use_sudo=true and the
         service itself runs as root: readonly exec then truly runs as mcp-ro."""
-        if cfg.get("use_sudo") and hasattr(os, "geteuid") and os.geteuid() == 0:
-            user = cfg.get("unix_users", {}).get(key.get("role", "readonly"))
-            if user and user != "root":
-                return ["sudo", "-n", "-u", user, "--"]
+        if self._can_drop(cfg, key):
+            return ["sudo", "-n", "-u", self._role_user(cfg, key), "--"]
         return []
 
+    def require_drop_for_exec(self, cfg, key):
+        """Fail closed: a non-root key must never silently run as root just
+        because sudo/use_sudo is missing or the role maps to root."""
+        if key.get("role") == "root":
+            return
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            if not cfg.get("use_sudo"):
+                raise ToolError(
+                    "exec denied: service runs as root but use_sudo is off; "
+                    "refusing to run non-root key as root")
+            user = self._role_user(cfg, key)
+            if user and user != "root":
+                try:
+                    pwd.getpwnam(user)
+                except KeyError:
+                    raise ToolError(
+                        f"exec denied: unix user not found: {user}")
+            # use_sudo on + role explicitly mapped to root by the admin
+            # (dev/test mock) runs as-is; production installs map muse/mcp-ro.
+
     def run_argv(self, cfg, key, argv, timeout=30):
-        timeout = max(1, min(int(timeout), 120))
-        full = self.identity_prefix(cfg, key) + argv
         try:
-            p = subprocess.run(full, capture_output=True, text=True,
-                               timeout=timeout, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                                                      "HOME": "/tmp", "LANG": "C.UTF-8"})
-        except subprocess.TimeoutExpired:
-            raise ToolError(f"command timed out after {timeout}s")
-        except FileNotFoundError:
-            raise ToolError(f"command not found: {argv[0]}")
-        return {"exit_code": p.returncode,
-                "stdout": p.stdout[:MAX_OUTPUT], "stderr": p.stderr[:MAX_OUTPUT],
-                "truncated": len(p.stdout) > MAX_OUTPUT}
+            timeout = max(1, min(int(timeout), 120))
+        except (TypeError, ValueError):
+            raise ToolError("timeout must be an integer")
+        full = self.identity_prefix(cfg, key) + argv
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": "/nonexistent", "LANG": "C.UTF-8"}
+        out_f = tempfile.TemporaryFile()
+        err_f = tempfile.TemporaryFile()
+        try:
+            try:
+                p = subprocess.Popen(full, stdout=out_f, stderr=err_f, env=env)
+            except FileNotFoundError:
+                raise ToolError(f"command not found: {argv[0]}")
+            try:
+                rc = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                raise ToolError(f"command timed out after {timeout}s")
+            out_f.seek(0); err_f.seek(0)
+            out = out_f.read(MAX_OUTPUT + 1).decode("utf-8", "replace")
+            err = err_f.read(MAX_OUTPUT + 1).decode("utf-8", "replace")
+        finally:
+            out_f.close(); err_f.close()
+        return {"exit_code": rc,
+                "stdout": out[:MAX_OUTPUT], "stderr": err[:MAX_OUTPUT],
+                "truncated": len(out) > MAX_OUTPUT}
 
     def check_blacklist(self, text):
         for rx in BLACKLIST_RE:
@@ -336,7 +476,13 @@ class Server:
         unit = str(args.get("unit", ""))
         if not re.fullmatch(r"[A-Za-z0-9_.@-]+", unit):
             raise ToolError("invalid unit name")
-        if unit not in cfg.get("service_allowlist", []):
+        allow = cfg.get("service_allowlist", [])
+        base = re.sub(r"\.(service|socket|timer|target)$", "", unit)
+        if base in ("ssh", "sshd"):
+            raise ToolError("blocked: ssh service")
+        if unit not in allow and base not in [
+                re.sub(r"\.(service|socket|timer|target)$", "", str(a))
+                for a in allow]:
             raise ToolError(f"unit not in allowlist: {unit}")
         return unit
 
@@ -349,9 +495,7 @@ class Server:
                 "exit_code": r["exit_code"]}
 
     def tool_service_restart(self, cfg, key, args):
-        unit = self._unit(cfg, args)
-        if unit in ("ssh", "sshd"):
-            raise ToolError("blocked: ssh service")
+        unit = self._unit(cfg, args)  # ssh/sshd blocked inside _unit
         if not shutil.which("systemctl"):
             return {"unit": unit, "restarted": False, "note": "systemctl not present"}
         r = self.run_argv(cfg, key, ["systemctl", "restart", unit], timeout=60)
@@ -399,58 +543,184 @@ class Server:
             pass
         return {"source": "/proc/net/tcp", "listen_ports": sorted(set(ports))}
 
-    def tool_fs_list(self, cfg, key, args):
-        path = self.resolve_path(cfg, key, args.get("path", cfg["allowed_roots"][0]))
-        entries = []
-        for name in sorted(os.listdir(path))[:500]:
-            full = os.path.join(path, name)
+    # ----- file tools: run as the role's unix user, never silently root --
+    def _fs_op(self, op, prm):
+        """Executed in the (possibly privilege-dropped) child. JSON-able I/O,
+        bytes travel base64."""
+        path = prm["path"]
+        if op == "list":
+            entries = []
+            for name in sorted(os.listdir(path))[:500]:
+                full = os.path.join(path, name)
+                try:
+                    st = os.lstat(full)
+                    entries.append({"name": name, "dir": os.path.isdir(full),
+                                    "size": st.st_size,
+                                    "symlink": os.path.islink(full)})
+                except OSError:
+                    entries.append({"name": name})
+            return {"path": path, "entries": entries}
+        if op == "read":
+            with open(path, "rb") as f:
+                f.seek(prm["offset"])
+                data = f.read(prm["length"])
+            return {"data_base64": base64.b64encode(data).decode(),
+                    "bytes": len(data)}
+        if op == "download":
+            size = os.path.getsize(path)
+            if size > MAX_FILE:
+                raise ToolError("file too large")
+            with open(path, "rb") as f:
+                data = f.read()
+            return {"bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "data_base64": base64.b64encode(data).decode()}
+        if op == "write":
+            data = base64.b64decode(prm["data_base64"])
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            mode = None
             try:
-                st = os.lstat(full)
-                entries.append({"name": name, "dir": os.path.isdir(full),
-                                "size": st.st_size, "symlink": os.path.islink(full)})
+                mode = os.stat(path).st_mode & 0o777
             except OSError:
-                entries.append({"name": name})
-        return {"path": path, "entries": entries}
+                pass
+            tmp = path + ".tmp-" + secrets.token_hex(4)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            if mode is not None:
+                os.chmod(tmp, mode)
+            os.replace(tmp, path)  # atomic
+            return {"path": path, "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()}
+        if op == "edit":
+            if os.path.getsize(path) > MAX_FILE:
+                raise ToolError("file too large")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            count = text.count(prm["old"])
+            if count != 1:
+                raise ToolError(f"old text occurs {count} times, need exactly 1")
+            new_text = text.replace(prm["old"], prm["new"])
+            return self._fs_op("write", {"path": path, "data_base64":
+                base64.b64encode(new_text.encode()).decode()})
+        raise ToolError(f"unknown fs op: {op}")
+
+    def _fs_as_role(self, cfg, key, op, prm):
+        """Root key / non-root service: direct. Non-root key on a root
+        service: fork + setgid/setuid to the role user; if that drop is
+        unavailable, fail closed instead of touching files as root."""
+        if key.get("role") == "root" or not (hasattr(os, "geteuid")
+                                             and os.geteuid() == 0):
+            return self._fs_op(op, prm)
+        user = self._role_user(cfg, key)
+        if not cfg.get("use_sudo") or not user:
+            raise ToolError(
+                "file tool denied: service runs as root but use_sudo is "
+                "off; refusing to access files as root for a non-root key")
+        if user == "root":
+            # Admin explicitly mapped this role to root (dev/test mock);
+            # production installs map muse/mcp-ro and really drop below.
+            return self._fs_op(op, prm)
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            raise ToolError(f"file tool denied: unix user not found: {user}")
+        rfd, wfd = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child: drop, run, report, hard-exit
+            try:
+                os.close(rfd)
+                os.setgroups([])
+                os.setgid(pw.pw_gid)
+                os.setuid(pw.pw_uid)
+                if os.geteuid() == 0:
+                    raise ToolError("privilege drop failed")
+                result = {"ok": True, "value": self._fs_op(op, prm)}
+            except BaseException as e:  # noqa: BLE001 - report to parent
+                result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            try:
+                os.write(wfd, json.dumps(result).encode())
+            finally:
+                os._exit(0)
+        os.close(wfd)
+        chunks, deadline = [], time.time() + 30
+        try:
+            while time.time() < deadline:
+                ready, _, _ = select.select([rfd], [], [], 0.5)
+                if ready:
+                    chunk = os.read(rfd, 262144)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    while True:
+                        chunk = os.read(rfd, 262144)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    break
+            else:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+                raise ToolError("file operation timed out")
+        finally:
+            os.close(rfd)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        try:
+            result = json.loads(b"".join(chunks).decode())
+        except Exception:
+            raise ToolError("file operation failed (no result from worker)")
+        if not result.get("ok"):
+            raise ToolError(result.get("error", "file operation failed"))
+        return result["value"]
+
+    def tool_fs_list(self, cfg, key, args):
+        roots = cfg.get("allowed_roots") or ["/home"]
+        path = self.resolve_path(cfg, key, args.get("path", roots[0]))
+        return self._fs_as_role(cfg, key, "list", {"path": path})
 
     def tool_fs_read(self, cfg, key, args):
         path = self.resolve_path(cfg, key, args.get("path"))
-        offset = max(0, int(args.get("offset", 0)))
-        length = max(1, min(int(args.get("length", 65536)), MAX_OUTPUT))
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read(length)
-        text = data.decode("utf-8", "replace")
+        try:
+            offset = max(0, int(args.get("offset", 0)))
+            length = max(1, min(int(args.get("length", 65536)), MAX_OUTPUT))
+        except (TypeError, ValueError):
+            raise ToolError("offset/length must be integers")
+        r = self._fs_as_role(cfg, key, "read",
+                             {"path": path, "offset": offset, "length": length})
+        text = base64.b64decode(r["data_base64"]).decode("utf-8", "replace")
         if not effective_scopes(key).get("sensitive_view"):
             text = redact(text)
-        return {"path": path, "offset": offset, "bytes": len(data), "content": text}
+        return {"path": path, "offset": offset, "bytes": r["bytes"],
+                "content": text}
 
     def tool_fs_write(self, cfg, key, args):
         path = self.resolve_path(cfg, key, args.get("path"), write=True)
         content = args.get("content", "")
-        if not isinstance(content, str) or len(content) > MAX_FILE:
+        if not isinstance(content, str) or len(content.encode()) > MAX_FILE:
             raise ToolError("content too large or not text")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp-" + secrets.token_hex(4)
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, path)  # atomic
         digest = sha256_hex(content)
         expected = args.get("sha256")
         if expected and expected != digest:
-            raise ToolError("sha256 mismatch after write")
-        return {"path": path, "bytes": len(content.encode()), "sha256": digest}
+            raise ToolError("sha256 mismatch (not written)")
+        return self._fs_as_role(cfg, key, "write", {"path": path,
+            "data_base64": base64.b64encode(content.encode()).decode()})
 
     def tool_fs_edit(self, cfg, key, args):
         path = self.resolve_path(cfg, key, args.get("path"), write=True)
         old, new = args.get("old", ""), args.get("new", "")
-        if not old:
-            raise ToolError("old text required")
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-        count = text.count(old)
-        if count != 1:
-            raise ToolError(f"old text occurs {count} times, need exactly 1")
-        return self.tool_fs_write(cfg, key, {"path": path, "content": text.replace(old, new)})
+        if not old or not isinstance(old, str) or not isinstance(new, str):
+            raise ToolError("old/new text required")
+        if len(new.encode()) > MAX_FILE:
+            raise ToolError("new text too large")
+        return self._fs_as_role(cfg, key, "edit",
+                                {"path": path, "old": old, "new": new})
 
     def tool_upload(self, cfg, key, args):
         path = self.resolve_path(cfg, key, args.get("path"), write=True)
@@ -460,23 +730,16 @@ class Server:
             raise ToolError("invalid base64")
         if len(data) > MAX_FILE:
             raise ToolError("file too large")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp-" + secrets.token_hex(4)
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, path)
-        return {"path": path, "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest()}
+        return self._fs_as_role(cfg, key, "write", {"path": path,
+            "data_base64": base64.b64encode(data).decode()})
 
     def tool_download(self, cfg, key, args):
+        # resolve_path already hard-denies install/config/audit and denies
+        # sensitive names without sensitive_view (user/readonly can never
+        # hold it), so secrets cannot be downloaded by non-root keys.
         path = self.resolve_path(cfg, key, args.get("path"))
-        if os.path.getsize(path) > MAX_FILE:
-            raise ToolError("file too large")
-        with open(path, "rb") as f:
-            data = f.read()
-        return {"path": path, "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "data_base64": base64.b64encode(data).decode()}
+        r = self._fs_as_role(cfg, key, "download", {"path": path})
+        return {"path": path, **r}
 
     # ----- exec: readonly (true readonly) and write modes -----
     def validate_readonly_argv(self, cfg, key, argv):
@@ -497,15 +760,37 @@ class Server:
             for a in rest[1:]:
                 if a.startswith("-") and a not in ("--no-pager", "-l"):
                     raise ToolError(f"flag not allowed: {a}")
+            units = [a for a in rest[1:] if not a.startswith("-")]
+            if rest[0] != "list-units":
+                if not units:
+                    raise ToolError("systemctl readonly: unit required")
+                for u in units:
+                    self._unit(cfg, {"unit": u})  # allowlist + ssh block
             return [cmd] + rest
         if cmd == "journalctl":
-            for a in rest:
+            units, i = [], 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ("-u", "--unit"):
+                    if i + 1 >= len(rest):
+                        raise ToolError("journalctl: -u needs a unit")
+                    units.append(rest[i + 1]); i += 2; continue
+                if a.startswith("--unit="):
+                    units.append(a.split("=", 1)[1]); i += 1; continue
+                if a in ("-f", "--follow"):
+                    raise ToolError("journalctl -f not allowed (never exits)")
                 if a.startswith("--vacuum") or a in ("--rotate", "--flush", "--sync"):
                     raise ToolError(f"flag not allowed: {a}")
                 if a.startswith("-") and not re.fullmatch(
-                        r"-(u|n|o|p|f|r|b|k|x|e|l|q|no-pager|-no-pager)", a) \
-                        and not re.fullmatch(r"--(no-pager|unit|lines|output|priority|since|until|boot|dmesg|reverse|follow)(=.*)?", a):
+                        r"-(u|n|o|p|r|b|k|x|e|l|q)", a) \
+                        and not re.fullmatch(r"--(no-pager|unit|lines|output|priority|since|until|boot|dmesg|reverse)(=.*)?", a) \
+                        and not re.fullmatch(r"-n\d+", a):
                     raise ToolError(f"flag not allowed: {a}")
+                i += 1
+            if not units:
+                raise ToolError("journalctl readonly: -u <allowlisted unit> required")
+            for u in units:
+                self._unit(cfg, {"unit": u})
             return [cmd] + rest
         if cmd == "ip":
             if not rest or rest[0] not in ("addr", "address", "route", "link", "neigh"):
@@ -513,12 +798,37 @@ class Server:
             if any(a in ("set", "add", "del", "delete", "flush") for a in rest):
                 raise ToolError("ip readonly: mutating subcommand rejected")
             return [cmd] + rest
-        if cmd == "grep" and any(a in ("-r", "-R", "--recursive") for a in rest):
-            raise ToolError("grep -r not allowed in readonly mode (path scope)")
+        if cmd == "grep":
+            for a in rest:
+                if a == "--recursive" or a.startswith("--recursive="):
+                    raise ToolError("grep recursive not allowed in readonly mode")
+                if a.startswith("-") and not a.startswith("--") and \
+                        any(c in a[1:] for c in "rR"):
+                    raise ToolError("grep recursive not allowed in readonly mode")
+                if a in ("-f", "-e", "--file", "--regexp") or \
+                        a.startswith(("--file=", "--regexp=")):
+                    raise ToolError("grep -f/-e not allowed in readonly mode")
+        if cmd == "mount" and rest:
+            raise ToolError("mount readonly: no arguments")
+        if cmd == "date" and rest and not all(a.startswith("+") for a in rest):
+            raise ToolError("date readonly: only +FORMAT")
+        if cmd == "hostname":
+            for a in rest:
+                if a.startswith("-") and any(c in a[1:] for c in "Fbs"):
+                    raise ToolError(f"flag not allowed for hostname: {a}")
+            if any(not a.startswith("-") for a in rest):
+                raise ToolError("hostname readonly: no positional argument")
+        if cmd == "ps":
+            for a in rest:
+                if "e" in a.lstrip("-") and not a.startswith("--"):
+                    raise ToolError("ps e (environment) not allowed in readonly mode")
         for a in rest:
             if a.startswith("-") and a != "-":
                 if flag_re is None or not re.fullmatch(flag_re, a):
                     raise ToolError(f"flag not allowed for {cmd}: {a}")
+        if cmd in ("ls", "df") and not [a for a in rest if not a.startswith("-")]:
+            roots = cfg.get("allowed_roots") or ["/home"]
+            rest = rest + [roots[0]]
         if cmd in READONLY_PATH_COMMANDS:
             paths = [a for a in rest if not a.startswith("-")]
             if cmd == "grep":
@@ -530,6 +840,7 @@ class Server:
         return [cmd] + rest
 
     def tool_exec_readonly(self, cfg, key, args):
+        self.require_drop_for_exec(cfg, key)
         argv = self.validate_readonly_argv(cfg, key, args.get("argv"))
         self.check_blacklist(" ".join(argv))
         r = self.run_argv(cfg, key, argv, timeout=args.get("timeout", 30))
@@ -543,12 +854,19 @@ class Server:
                 raise ToolError("permission denied: scope 'exec_shell' is off")
             command = str(args["shell"])
             self.check_blacklist(command)
+            self.require_drop_for_exec(cfg, key)
             return {"shell": True, **self.run_argv(
-                cfg, key, ["bash", "-lc", command], timeout=args.get("timeout", 60))}
+                cfg, key, ["bash", "--noprofile", "--norc", "-c", command],
+                timeout=args.get("timeout", 60))}
         argv = args.get("argv")
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
             raise ToolError("argv must be a non-empty string array, or use shell mode")
+        if not effective_scopes(key).get("exec_shell") and \
+                INTERPRETER_RE.match(os.path.basename(argv[0])):
+            raise ToolError(
+                "interpreter argv (bash/python/...) requires exec_shell scope")
         self.check_blacklist(" ".join(argv))
+        self.require_drop_for_exec(cfg, key)
         return {"argv": argv, **self.run_argv(cfg, key, argv,
                                               timeout=args.get("timeout", 60))}
 
@@ -714,7 +1032,7 @@ color:#ffc4c4;border-radius:12px;padding:10px 12px;font-size:13px;margin-top:14p
 <main id="app" style="display:none">
 <div class="card"><b>总览</b><div id="overview" class="mut" style="margin-top:6px"></div>
 <p class="mut">开关改完立即生效：对方下一次调用就按新权限走，不用换钥匙、不用重启。关掉「执行命令」，对方还能查看等只读功能。</p>
-<p class="mut">给其他 Agent 接入：点每把钥匙下面的「复制接入配置」，把这段 JSON 直接丢给 Agent（或填进它的 MCP 设置）就能连。配置里的地址跟随你进入面板的方式：用域名进就是域名版，用 IP+端口进就是 IP 版。</p></div>
+<p class="mut">钥匙只存哈希、明文只在创建/轮换时显示一次（和各家 API Key 一样，面板里也找不回）；改权限开关不换钥匙、立即生效。给 Agent 接入：新建钥匙时复制带真实钥匙的完整配置；已有钥匙点「轮换并复制配置」会生成新钥匙（旧的立即失效）并复制完整配置。配置地址跟随你进入面板的方式：域名进就是域名版，IP+端口进就是 IP 版。</p></div>
 <div class="card"><h2>新建钥匙</h2>
 <input id="kname" placeholder="钥匙名 如 qiqi"> <input id="kowner" placeholder="持有人 如 柒柒">
 <select id="kpreset"></select> <button onclick="createKey()">创建并显示钥匙（只显示一次）</button>
@@ -902,10 +1220,12 @@ let sel=document.getElementById('kpreset');sel.innerHTML='';
 for(let k in S.presets){let o=document.createElement('option');o.value=k;
 o.textContent=S.presets[k].label+'（'+S.role_labels[S.presets[k].role]+'）';sel.appendChild(o)}
 renderKeys();renderAudit()}
-function cfgBlock(id,cfg,curl,note){return '<div class="cfg" id="cfg-'+id+'">'+
+function cfgBlock(id,cfg,curl,note,fresh){return '<div class="cfg" id="cfg-'+id+'">'+
 (note?'<div class="mut">'+esc(note)+'</div>':'')+
 '<pre>'+esc(JSON.stringify(cfg,null,2))+'</pre>'+
-'<div class="rowbtns"><button onclick="copyCfg(\''+id+'\')">复制接入配置</button>'+
+'<div class="rowbtns">'+(fresh
+?'<button onclick="copyCfg(\''+id+'\')">复制接入配置（含真实钥匙）</button>'
+:'<button onclick="rotateAndCopy(\''+id+'\')">轮换并复制配置（旧钥匙立即失效）</button>')+
 '<button class="ghost" onclick="copyCurl(\''+id+'\')">复制 curl 示例</button></div>'+
 '<pre>'+esc(curl)+'</pre></div>'}
 let CFG={};
@@ -923,16 +1243,26 @@ h+='<td><select onchange="preset(\''+k.id+'\',this.value)"><option value="">套�
 for(let p in S.presets)h+='<option value="'+p+'">'+S.presets[p].label+'</option>';
 h+='</select><div class="rowbtns">'+
 '<button onclick="toggleCfg(\''+k.id+'\')">接入配置</button>'+
-'<button class="ghost" onclick="copyCfg(\''+k.id+'\')">复制接入配置</button>'+
-'<button class="ghost" onclick="rotateKey(\''+k.id+'\',\''+esc(k.name)+'\')">轮换钥匙</button>'+
+'<button class="ghost" onclick="rotateAndCopy(\''+k.id+'\')">轮换并复制配置</button>'+
+'<button class="ghost" onclick="rotateKey(\''+k.id+'\')">轮换钥匙</button>'+
 '<button class="ghost" onclick="enable(\''+k.id+'\','+(!k.enabled)+')">'+
 (k.enabled?'停用':'启用')+'</button></div>'+
 cfgBlock(k.id,k.client_config,k.curl_example,
-'已有钥匙只存哈希、明文找不回，配置里是 <你的钥匙> 占位：把持有人手里的真实钥匙填进去；忘了就点「轮换钥匙」生成新的（旧的立即失效）。')+
+'已有钥匙只存哈希、明文找不回，下方是占位预览不能直接用；点「轮换并复制配置」生成新钥匙（旧的立即失效）并复制含真实钥匙的完整配置。改权限开关不换钥匙。')+
 '</td></tr>'}
 document.getElementById('keys').innerHTML=h+'</table>'}
 function toggleCfg(id){document.getElementById('cfg-'+id).classList.toggle('open')}
 function copyCfg(id){copyText(JSON.stringify(CFG[id].cfg,null,2),'接入配置')}
+function keyName(id){let k=(S.keys||[]).find(x=>x.id===id);return k?k.name:id}
+async function rotateAndCopy(id){let name=keyName(id);
+if(!confirm('轮换「'+name+'」并复制完整配置？旧钥匙立即失效，持有人必须换上复制出的新配置。'))return;
+let d=await api('/panel/api/rotate','POST',{id});
+if(d.key){showNewKey(d,'「'+name+'」已轮换，旧钥匙已失效');
+await copyText(JSON.stringify(d.client_config,null,2),'含新钥匙的接入配置');
+toast('已轮换并复制完整配置，旧钥匙立即失效')}
+else toast(d.error||'轮换失败');
+let keep=document.getElementById('newkey').innerHTML;await load();
+document.getElementById('newkey').innerHTML=keep}
 function copyCurl(id){copyText(CFG[id].curl,'curl 示例')}
 function renderAudit(){let h='<table><tr><th>时间</th><th>钥匙</th><th>工具</th><th>结果</th><th>详情</th></tr>';
 for(let a of S.audit.slice().reverse())h+='<tr><td>'+esc(a.ts)+'</td><td>'+esc(a.key||'-')+
@@ -948,7 +1278,7 @@ toast(d.message||'已更新');load()}
 function showNewKey(d,title){CFG[d.id]={cfg:d.client_config,curl:d.curl_example};
 document.getElementById('newkey').innerHTML='<p class="ok">'+esc(title)+
 '（只显示这一次，请存入安全位置；下面配置已带真实钥匙，复制直接丢给 Agent）：</p>'+
-'<pre>'+esc(d.key)+'</pre>'+cfgBlock(d.id,d.client_config,d.curl_example,'');
+'<pre>'+esc(d.key)+'</pre>'+cfgBlock(d.id,d.client_config,d.curl_example,'',true);
 document.getElementById('cfg-'+d.id).classList.add('open')}
 async function createKey(){let d=await api('/panel/api/keys','POST',
 {name:document.getElementById('kname').value,owner:document.getElementById('kowner').value,
@@ -956,7 +1286,8 @@ preset:document.getElementById('kpreset').value});
 if(d.key){showNewKey(d,'新钥匙已创建');toast('钥匙已创建')}else toast(d.error||'创建失败');
 let keep=document.getElementById('newkey').innerHTML;await load();
 document.getElementById('newkey').innerHTML=keep}
-async function rotateKey(id,name){if(!confirm('轮换「'+name+'」的钥匙？旧钥匙立即失效，持有人必须换上新配置。'))return;
+async function rotateKey(id){let name=keyName(id);
+if(!confirm('轮换「'+name+'」的钥匙？旧钥匙立即失效，持有人必须换上新配置。'))return;
 let d=await api('/panel/api/rotate','POST',{id});
 if(d.key){showNewKey(d,'「'+name+'」已轮换，旧钥匙已失效');toast('轮换完成，旧钥匙立即失效')}
 else toast(d.error||'轮换失败');
@@ -970,6 +1301,9 @@ load().catch(()=>show(false));
 def make_handler(srv):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        server_version = "remote-mcp"
+        sys_version = ""
+        timeout = 30
 
         def log_message(self, *a):
             pass
@@ -984,10 +1318,31 @@ def make_handler(srv):
             self.end_headers()
             self.wfile.write(body)
 
-        def read_json(self):
-            n = int(self.headers.get("Content-Length", 0))
+        def read_json(self, limit=MAX_BODY):
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                raise ValueError("invalid Content-Length")
+            if n < 0 or n > limit:
+                raise OverflowError(f"request body too large (limit {limit} bytes)")
             raw = self.rfile.read(n) if n else b"{}"
-            return json.loads(raw.decode() or "{}")
+            self._body_len = len(raw)
+            obj = json.loads(raw.decode() or "{}")
+            if not isinstance(obj, dict):
+                raise ValueError("json body must be an object")
+            return obj
+
+        def client_ip(self, cfg):
+            if cfg.get("trust_proxy"):
+                xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                if xff:
+                    return xff
+            return self.client_address[0] if self.client_address else "?"
+
+        def panel_audit(self, cfg, action, detail="", ok=True):
+            srv.audit(cfg, {"name": "panel-admin", "owner": "panel",
+                            "role": "panel"}, action,
+                      {"ip": self.client_ip(cfg)}, ok, detail=detail)
 
         def origin_ok(self):
             origin = self.headers.get("Origin")
@@ -1071,8 +1426,16 @@ def make_handler(srv):
                     apath = os.path.join(os.path.dirname(
                         os.path.abspath(srv.config.path)), apath)
                 try:
-                    with open(apath, encoding="utf-8") as f:
-                        audit = [json.loads(l) for l in f.readlines()[-50:] if l.strip()]
+                    with open(apath, "rb") as f:
+                        f.seek(0, os.SEEK_END)
+                        f.seek(max(0, f.tell() - 262144))
+                        tail = f.read().decode("utf-8", "replace")
+                    audit = []
+                    for line in tail.splitlines()[-50:]:
+                        try:
+                            audit.append(json.loads(line))
+                        except ValueError:
+                            continue
                 except OSError:
                     pass
                 keys = []
@@ -1101,24 +1464,55 @@ def make_handler(srv):
             cfg = srv.config.load()
             if self.path == "/mcp":
                 return self.handle_mcp(cfg)
+            secure = "; Secure" if request_is_https(cfg, self.headers) else ""
             if self.path == "/panel/api/login":
-                body = self.read_json()
+                try:
+                    body = self.read_json()
+                except OverflowError as e:
+                    return self.send_json(413, {"ok": False, "error": str(e)})
+                except Exception:
+                    return self.send_json(400, {"ok": False, "error": "invalid json"})
+                ip = self.client_ip(cfg)
+                now = time.time()
+                with srv.login_lock:
+                    fails = [t for t in srv.login_fails.get(ip, [])
+                             if now - t < 300]
+                    srv.login_fails[ip] = fails
+                    locked = len([t for t in fails if now - t < 60]) >= 5
+                if locked:
+                    self.panel_audit(cfg, "panel_login", "rate limited", ok=False)
+                    return self.send_json(429, {"ok": False,
+                        "error": "too many failed logins, try again in a few minutes"})
+                password = str(body.get("password", ""))
                 user_ok = hmac.compare_digest(
                     str(body.get("username", "")).strip(),
                     str(cfg.get("admin_username", "admin")))
-                if user_ok and hmac.compare_digest(
-                        sha256_hex(str(body.get("password", ""))),
-                        cfg.get("admin_password_hash", "")):
+                pw_ok = verify_password(password, cfg.get("admin_password_hash", ""))
+                if user_ok and pw_ok:
+                    with srv.login_lock:
+                        srv.login_fails.pop(ip, None)
+                    if not str(cfg.get("admin_password_hash", "")).startswith("pbkdf2_sha256$"):
+                        cfg["admin_password_hash"] = hash_password(password)
+                        srv.config.save(cfg)  # upgrade legacy hash in place
                     try:
                         ttl = float(cfg.get("session_ttl_hours", 12))
                     except (TypeError, ValueError):
                         ttl = 12
                     ttl = min(max(ttl, 0.0005), 168) * 3600
                     token = secrets.token_urlsafe(32)
-                    srv.sessions[token] = time.time() + ttl
+                    # prune expired sessions, cap table size
+                    srv.sessions = {t: e for t, e in srv.sessions.items()
+                                    if e > now}
+                    if len(srv.sessions) >= 20:
+                        srv.sessions.pop(min(srv.sessions, key=srv.sessions.get))
+                    srv.sessions[token] = now + ttl
+                    self.panel_audit(cfg, "panel_login", "success")
                     return self.send_json(200, {"ok": True}, {
                         "Set-Cookie": (f"rmcp_admin={token}; HttpOnly; Path=/; "
-                                       f"SameSite=Strict; Max-Age={int(ttl)}")})
+                                       f"SameSite=Strict; Max-Age={int(ttl)}{secure}")})
+                with srv.login_lock:
+                    srv.login_fails.setdefault(ip, []).append(now)
+                self.panel_audit(cfg, "panel_login", "failed", ok=False)
                 return self.send_json(200, {"ok": False})
             if self.path == "/panel/api/logout":
                 # Works even with an expired session: kill it server-side
@@ -1128,7 +1522,7 @@ def make_handler(srv):
                     srv.sessions.pop(token, None)
                 return self.send_json(200, {"ok": True}, {
                     "Set-Cookie": "rmcp_admin=; HttpOnly; Path=/; "
-                                  "SameSite=Strict; Max-Age=0"})
+                                  f"SameSite=Strict; Max-Age=0{secure}"})
             if self.path.startswith("/panel/api/"):
                 if not self.panel_authed():
                     return self.send_json(401, {"error": "login required"})
@@ -1136,7 +1530,12 @@ def make_handler(srv):
             return self.send_json(404, {"error": "not found"})
 
         def handle_panel(self, cfg):
-            body = self.read_json()
+            try:
+                body = self.read_json()
+            except OverflowError as e:
+                return self.send_json(413, {"error": str(e)})
+            except Exception:
+                return self.send_json(400, {"error": "invalid json"})
             keys = cfg.setdefault("keys", [])
 
             def find(kid):
@@ -1144,15 +1543,27 @@ def make_handler(srv):
 
             if self.path == "/panel/api/keys":
                 preset = PRESETS.get(body.get("preset", "readonly"), PRESETS["readonly"])
+                try:
+                    rate = int(body.get("rate_per_min", 120))
+                    exp = body.get("expires_at")
+                    if exp is not None:
+                        exp = float(exp)
+                except (TypeError, ValueError):
+                    return self.send_json(400, {"error": "rate_per_min/expires_at must be numeric"})
+                if not 1 <= rate <= 10000:
+                    return self.send_json(400, {"error": "rate_per_min out of range"})
                 plain = "rmcp_" + secrets.token_urlsafe(32)
-                key = {"id": secrets.token_hex(6), "name": str(body.get("name") or "key"),
-                       "owner": str(body.get("owner") or ""), "role": preset["role"],
+                key = {"id": secrets.token_hex(6),
+                       "name": str(body.get("name") or "key")[:80],
+                       "owner": str(body.get("owner") or "")[:80],
+                       "role": preset["role"],
                        "scopes": {s: bool(preset["scopes"].get(s)) for s in SCOPES},
                        "key_hash": sha256_hex(plain), "enabled": True,
-                       "expires_at": body.get("expires_at"),
-                       "rate_per_min": int(body.get("rate_per_min", 120))}
+                       "expires_at": exp, "rate_per_min": rate}
                 keys.append(key)
                 srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_create_key",
+                                 f"{key['name']} role={key['role']}")
                 ccfg, curl, _ = client_config(cfg, self.headers, key["name"], plain)
                 return self.send_json(200, {"ok": True, "key": plain, "id": key["id"],
                                             "client_config": ccfg, "curl_example": curl})
@@ -1163,6 +1574,7 @@ def make_handler(srv):
                 plain = "rmcp_" + secrets.token_urlsafe(32)
                 key["key_hash"] = sha256_hex(plain)
                 srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_rotate_key", str(key.get("name")))
                 ccfg, curl, _ = client_config(cfg, self.headers, key.get("name"), plain)
                 return self.send_json(200, {"ok": True, "key": plain, "id": key["id"],
                                             "client_config": ccfg, "curl_example": curl,
@@ -1173,6 +1585,8 @@ def make_handler(srv):
                     return self.send_json(400, {"error": "unknown scope"})
                 key.setdefault("scopes", {})[scope] = bool(body.get("value"))
                 srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_toggle",
+                                 f"{key.get('name')} {scope}={bool(body.get('value'))}")
                 state = "已打开" if body.get("value") else "已关闭"
                 return self.send_json(200, {"ok": True, "message":
                     f"{key['name']} 的「{SCOPE_LABELS[scope]}」{state}，下一次调用立即生效"})
@@ -1183,11 +1597,15 @@ def make_handler(srv):
                 key["role"] = preset["role"]
                 key["scopes"] = {s: bool(preset["scopes"].get(s)) for s in SCOPES}
                 srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_preset",
+                                 f"{key.get('name')} preset={body.get('preset')}")
                 return self.send_json(200, {"ok": True, "message":
                     f"{key['name']} 已套用「{preset['label']}」预设，立即生效"})
             if self.path == "/panel/api/enable":
                 key["enabled"] = bool(body.get("value"))
                 srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_enable",
+                                 f"{key.get('name')} enabled={key['enabled']}")
                 return self.send_json(200, {"ok": True, "message":
                     f"{key['name']} 已{'启用' if key['enabled'] else '停用'}，立即生效"})
             return self.send_json(404, {"error": "not found"})
@@ -1198,10 +1616,14 @@ def make_handler(srv):
             if not key:
                 return self.send_json(401, {"error": "invalid or disabled key"})
             try:
-                req = self.read_json()
+                req = self.read_json(limit=MAX_UPLOAD_BODY)
+            except OverflowError as e:
+                return self.send_json(413, {"error": str(e)})
             except Exception:
                 return self.send_json(400, {"error": "invalid json"})
             method, rid = req.get("method", ""), req.get("id")
+            if not isinstance(method, str):
+                return self.send_json(400, {"error": "invalid method"})
             if method.startswith("notifications/"):
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
@@ -1223,7 +1645,20 @@ def make_handler(srv):
                 return self.rpc(rid, {"tools": tool_list_for(key)})
             if method == "tools/call":
                 params = req.get("params") or {}
+                if not isinstance(params, dict):
+                    return self.send_json(400, {"error": "invalid params"})
                 name, args = params.get("name", ""), params.get("arguments") or {}
+                if not isinstance(name, str) or not isinstance(args, dict):
+                    return self.send_json(400, {"error": "invalid tool call"})
+                if name != "upload" and getattr(self, "_body_len", 0) > MAX_BODY:
+                    return self.send_json(413, {"error":
+                        f"request body too large (limit {MAX_BODY} bytes; upload excepted)"})
+                if not srv.tool_sem.acquire(blocking=False):
+                    return self.rpc(rid, {
+                        "content": [{"type": "text",
+                                     "text": "server busy: concurrency limit"}],
+                        "structuredContent": {"error": "concurrency limit"},
+                        "isError": True})
                 start = time.time()
                 try:
                     result = srv.call_tool(cfg, key, name, args)
@@ -1245,6 +1680,8 @@ def make_handler(srv):
                     return self.rpc(rid, {
                         "content": [{"type": "text", "text": f"internal error: {type(e).__name__}"}],
                         "isError": True})
+                finally:
+                    srv.tool_sem.release()
             return self.send_json(200, {"jsonrpc": "2.0", "id": rid,
                                         "error": {"code": -32601,
                                                   "message": f"method not found: {method}"}})

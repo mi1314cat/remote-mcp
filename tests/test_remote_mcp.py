@@ -44,8 +44,8 @@ class RemoteMcpV2Test(unittest.TestCase):
             "admin_password_hash": sha(ADMIN_PW),
             "allowed_roots": [cls.work],
             "service_allowlist": ["demo-service"],
-            "unix_users": {"root": "root", "user": "muse", "readonly": "mcp-ro"},
-            "use_sudo": False, "audit_log": "audit.jsonl",
+            "unix_users": {"root": "root", "user": "root", "readonly": "root"},
+            "use_sudo": True, "trust_proxy": True, "audit_log": "audit.jsonl",
             "keys": [
                 {"id": "kfull", "name": "xiaobai", "owner": "小白", "role": "root",
                  "scopes": {s: True for s in all_scopes},
@@ -341,11 +341,11 @@ class RemoteMcpV2Test(unittest.TestCase):
         self.assertIn("https://mcp.example.com/mcp", k["curl_example"])
         # IP:port in -> IP:port config out
         status, _, body = self.http("GET", "/panel/api/state", cookie=cookie,
-                                    headers={"Host": "107.173.154.178:8798"})
-        self.assertEqual(body["mcp_url"], "http://107.173.154.178:8798/mcp")
+                                    headers={"Host": "203.0.113.10:8798"})
+        self.assertEqual(body["mcp_url"], "http://203.0.113.10:8798/mcp")
         # tunnel forwarded headers win over Host
         status, _, body = self.http("GET", "/panel/api/state", cookie=cookie,
-                                    headers={"Host": "107.173.154.178:8798",
+                                    headers={"Host": "203.0.113.10:8798",
                                              "X-Forwarded-Host": "tunnel.example.com",
                                              "X-Forwarded-Proto": "https"})
         self.assertEqual(body["mcp_url"], "https://tunnel.example.com/mcp")
@@ -425,7 +425,7 @@ class RemoteMcpV2Test(unittest.TestCase):
         # 1.0.0 formal baseline (seamless parallax, ex-2.1.4). The 2.1.5
         # click-interaction variant felt wrong to the user and was rolled
         # back 2026-12-31; it lives in deprecated/ and must not redeploy.
-        self.assertIn("1.0.1", html + open(
+        self.assertIn("1.0.3", html + open(
             os.path.join(os.path.dirname(__file__), "..", "bin",
                          "remote_mcp.py")).read())
 

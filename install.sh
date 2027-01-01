@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# remote-mcp 一键安装 / 管理（版本 1.0.2）
+# remote-mcp 一键安装 / 管理（版本 1.0.3）
 # 一键安装（复制粘贴一条命令）:
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/install.sh)
 # 首次安装会让用户选择监听方式：仅本机 127.0.0.1（推荐，反代域名/隧道接入）
@@ -17,10 +17,12 @@ set -u
 
 INSTALL_DIR="${REMOTE_MCP_DIR:-/root/catmi/remote-mcp}"
 PORT="${REMOTE_MCP_PORT:-8798}"
-BIND="${REMOTE_MCP_BIND:-0.0.0.0}"
+BIND="${REMOTE_MCP_BIND:-127.0.0.1}"
 BIND_SET="${REMOTE_MCP_BIND:+1}"
 SERVICE="${REMOTE_MCP_SERVICE:-remote-mcp}"
 REPO_RAW="${REMOTE_MCP_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/remote-mcp/main}"
+# bin 代码完整性：发布时回填 bin/remote_mcp.py 的 sha256，拉取后强制校验
+BIN_SHA256="f1301ff06396a8b0500aa2d52a4befa58ec61882dde55463109bdaa995604b09"
 YES=0
 CMD=""
 
@@ -180,6 +182,13 @@ fetch_asset() {  # 高清素材: 本地二进制优先，GitHub 上以 base64 �
 
 sync_program() {
   fetch "bin/remote_mcp.py" "${INSTALL_DIR}/bin/remote_mcp.py"
+  if [ -n "$BIN_SHA256" ]; then
+    verify_asset "${INSTALL_DIR}/bin/remote_mcp.py" "$BIN_SHA256" "bin/remote_mcp.py"
+  elif [ -f "${SCRIPT_DIR}/bin/remote_mcp.py" ]; then
+    echo "⚠️ BIN_SHA256 未回填，本地源安装跳过代码校验（发布版必须回填）"
+  else
+    die "BIN_SHA256 未回填，远程拉取拒绝安装未校验代码"
+  fi
   chmod +x "${INSTALL_DIR}/bin/remote_mcp.py"
   # 高清登录素材原样同步，禁止二次压缩（压小全屏会糊）
   for f in whale.jpg dragon.jpg whale.mp4 dragon.mp4; do
@@ -206,7 +215,11 @@ ensure_users() {
         || { rm -f /etc/sudoers.d/remote-mcp; die "sudoers 配置校验失败，已撤销"; }
     fi
   else
-    echo "⚠️ 没找到 sudo，exec 降权不可用（use_sudo 将写 false，只读档靠工具白名单）"
+    if [ "${REMOTE_MCP_ALLOW_NO_SUDO:-}" = "1" ]; then
+      echo "⚠️ 没找到 sudo 且已显式允许：exec 对非 root 档将被禁用（fail-closed），文件工具非 root 档写操作拒绝"
+    else
+      die "没找到 sudo：分档降权依赖 sudo，请先安装（apt install -y sudo）后重试；确需无 sudo 运行请设 REMOTE_MCP_ALLOW_NO_SUDO=1（exec 非 root 档禁用）"
+    fi
   fi
 }
 USE_SUDO=0
@@ -231,9 +244,10 @@ Restart=always
 RestartSec=3
 MemoryMax=256M
 CPUQuota=50%
+# NoNewPrivileges 必须为 false：exec/文件工具靠 sudo 降权到 muse/mcp-ro
 NoNewPrivileges=false
 ProtectSystem=strict
-ReadWritePaths=$(unit_q "${INSTALL_DIR}") /root/catmi /home
+ReadWritePaths=$(unit_q "${INSTALL_DIR}") /home
 PrivateTmp=true
 
 [Install]
@@ -316,7 +330,7 @@ cfg = json.load(open(p))
 cfg["port"] = int(os.environ["REMOTE_MCP_PORT_V"])
 cfg["bind"] = os.environ["REMOTE_MCP_BIND_V"]
 cfg["use_sudo"] = os.environ.get("REMOTE_MCP_SUDO_V") == "1"
-cfg["allowed_roots"] = ["/root/catmi", "/home"]
+cfg["allowed_roots"] = ["/home"]
 cfg["service_allowlist"] = [os.environ["REMOTE_MCP_SERVICE_V"]]
 json.dump(cfg, open(p, "w"), ensure_ascii=False, indent=2)
 os.chmod(p, 0o600)
@@ -372,6 +386,18 @@ do_update() {
   need_root; check_env; guard_install_dir
   [ -f "${INSTALL_DIR}/config.json" ] || die "没检测到已有安装（${INSTALL_DIR}），先 --install"
   PORT="$(cfg_port)"; BIND="$(cfg_bind)"
+  REMOTE_MCP_DIR_V="$INSTALL_DIR" python3 -c '
+import json, os
+d = os.environ["REMOTE_MCP_DIR_V"]
+try:
+    roots = json.load(open(os.path.join(d, "config.json"))).get("allowed_roots", [])
+except Exception:
+    roots = []
+for r in roots:
+    rr = os.path.realpath(r)
+    if d == rr or d.startswith(rr.rstrip("/") + "/"):
+        print("⚠️ allowed_roots 中的 %s 覆盖安装目录：新版已硬拒绝访问安装目录，仍建议收窄 allowed_roots" % r)
+' || true
   local bak="${INSTALL_DIR}.bak-$(date +%Y%m%d%H%M%S)"
   cp -a "${INSTALL_DIR}" "$bak" || die "备份失败，更新中止"
   echo "已备份到 ${bak}"
@@ -385,7 +411,8 @@ do_update() {
       && die "更新失败，已回滚旧版并恢复运行（备份保留在 ${bak}）"
     die "更新失败且自动回滚未完全成功，手动恢复: cp -a ${bak}/. ${INSTALL_DIR}/ 后 systemctl restart ${SERVICE}"
   fi
-  echo "✅ 更新完成，config/钥匙/审计原样保留（备份 ${bak}）"
+  ls -dt "${INSTALL_DIR}".bak-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done
+  echo "✅ 更新完成，config/钥匙/审计原样保留（备份 ${bak}，仅保留最近 3 份）"
 }
 
 do_status() {
@@ -428,9 +455,10 @@ do_purge() {
   rm -f "/etc/systemd/system/${SERVICE}.service" /etc/sudoers.d/remote-mcp || fail=1
   systemctl daemon-reload || fail=1
   rm -rf "${INSTALL_DIR}" || fail=1
+  rm -rf "${INSTALL_DIR}".bak-* || fail=1
   [ ! -e "${INSTALL_DIR}" ] || fail=1
   [ "$fail" = 0 ] || die "purge 未完全成功，请手动检查 ${INSTALL_DIR} 与 systemctl status ${SERVICE}"
-  echo "✅ 已 purge：服务、配置、钥匙、审计全删（mcp-ro/muse 系统用户保留，未删）"
+  echo "✅ 已 purge：服务、配置、钥匙、审计及更新备份全删（mcp-ro/muse 系统用户保留，未删）"
 }
 
 do_restart() {

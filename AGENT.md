@@ -57,7 +57,7 @@ public_base_url/allowed_roots/service_allowlist/unix_users/use_sudo/
 audit_log/keys[]`。keys 只存 `key_hash`（SHA-256），含
 `name/owner/role/scopes/enabled/expires_at/rate_per_min`。
 更新/重装不得覆盖 config.json；`--init` 已存在时拒绝覆盖。
-一键安装默认：allowed_roots=`/root/catmi,/home`、
+一键安装默认：allowed_roots=`/home`（安装目录硬拒绝）、
 service_allowlist=`[服务名]`、use_sudo=true、
 unix_users=root/muse/mcp-ro（安装脚本建 muse 与 mcp-ro 并配
 /etc/sudoers.d/remote-mcp 降权）。
