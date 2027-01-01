@@ -10,49 +10,56 @@ Permission model: key = agent identity. Scopes are re-read from the config
 file on every call, so toggling a switch in the panel takes effect on the
 next call without rotating the key or restarting the service.
 """
-import argparse, base64, hashlib, hmac, json, os, platform, pwd, re, secrets, select, tempfile
+import argparse, base64, hashlib, hmac, json, os, platform, pwd, re, secrets, select, tempfile, urllib.error, urllib.request
 import shutil, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.0.4"
+VERSION = "2.2.1"
 SUPPORTED_PROTOCOLS = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
 SCOPES = ["view", "logs", "fs_read", "fs_write", "exec_readonly", "exec",
           "exec_shell", "service_restart", "upload", "download",
-          "nodes_view", "sensitive_view"]
+          "nodes_view", "sensitive_view",
+          "board_read", "board_write", "board_vote", "board_admin",
+          "invite_create", "invite_list", "invite_renew", "invite_revoke"]
 SCOPE_LABELS = {
     "view": "查看状态", "logs": "看日志", "fs_read": "读文件",
     "fs_write": "写文件", "exec_readonly": "只读命令", "exec": "执行命令",
     "exec_shell": "Shell模式", "service_restart": "重启服务",
     "upload": "上传", "download": "下载", "nodes_view": "查看节点链接",
-    "sensitive_view": "看敏感配置",
+    "sensitive_view": "看敏感配置", "board_read": "留言板看帖", "board_write": "留言板发帖", "board_vote": "留言板投票",
+    "board_admin": "留言板完全权限（建项目/拉人/移出）", "invite_create": "邀请生成链接", "invite_list": "邀请查看", "invite_renew": "邀请续期",
+    "invite_revoke": "邀请撤销",
 }
 # Role ceiling: even if a scope switch is on, a role can never exceed this.
 ROLE_CEILING = {
     "root": set(SCOPES),
-    "user": set(SCOPES) - {"sensitive_view"},
-    "readonly": {"view", "logs", "fs_read", "exec_readonly"},
+    "user": set(SCOPES) - {"sensitive_view", "board_admin"},
+    "readonly": {"view", "logs", "fs_read", "exec_readonly", "board_read"},
 }
 ROLE_LABELS = {"root": "root 管理员", "user": "普通用户", "readonly": "只读观察"}
 PRESETS = {
-    "full":     {"label": "全权",     "role": "root",
+    "full":     {"label": "root 全开", "desc": "全部权限打开", "role": "root",
                  "scopes": {s: True for s in SCOPES}},
-    "collab":   {"label": "协同开发", "role": "user",
+    "collab":   {"label": "普通用户", "desc": "能干活，关敏感/重启/邀请", "role": "user",
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 1,
                             "exec_readonly": 1, "exec": 1, "exec_shell": 0,
                             "service_restart": 0, "upload": 1, "download": 1,
-                            "nodes_view": 0, "sensitive_view": 0}},
-    "readonly": {"label": "只读观察", "role": "readonly",
+                            "nodes_view": 0, "sensitive_view": 0, "board_read": 1, "board_write": 1, "board_vote": 1, "board_admin": 0,
+                            "invite_create": 0, "invite_list": 0, "invite_renew": 0, "invite_revoke": 0}},
+    "readonly": {"label": "只读观察", "desc": "只看不改", "role": "readonly",
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 0,
                             "exec_readonly": 1, "exec": 0, "exec_shell": 0,
                             "service_restart": 0, "upload": 0, "download": 0,
-                            "nodes_view": 0, "sensitive_view": 0}},
-    "viewonly": {"label": "仅查看",   "role": "readonly",
+                            "nodes_view": 0, "sensitive_view": 0, "board_read": 1, "board_write": 0, "board_vote": 0, "board_admin": 0,
+                            "invite_create": 0, "invite_list": 0, "invite_renew": 0, "invite_revoke": 0}},
+    "viewonly": {"label": "仅查看",   "desc": "最少权限", "role": "readonly",
                  "scopes": {"view": 1, "logs": 1, "fs_read": 1, "fs_write": 0,
                             "exec_readonly": 0, "exec": 0, "exec_shell": 0,
                             "service_restart": 0, "upload": 0, "download": 0,
-                            "nodes_view": 0, "sensitive_view": 0}},
+                            "nodes_view": 0, "sensitive_view": 0, "board_read": 1, "board_write": 0, "board_vote": 0, "board_admin": 0,
+                            "invite_create": 0, "invite_list": 0, "invite_renew": 0, "invite_revoke": 0}},
 }
 
 TOOL_SCOPE = {
@@ -63,10 +70,72 @@ TOOL_SCOPE = {
     "fs_write": "fs_write", "fs_edit": "fs_write",
     "upload": "upload", "download": "download",
     "service_restart": "service_restart", "node_links": "nodes_view",
+    "board_list": "board_read", "board_post": "board_write",
+    "board_unread": "board_read", "board_read": "board_read",
+    "board_projects": "board_read",
+    "board_ack": "board_write", "board_vote": "board_vote",
+    "board_project_create": "board_admin", "board_members": "board_read",
+    "board_member_add": "board_admin", "board_member_remove": "board_admin",
+    "invite_create": "invite_create", "invite_list": "invite_list",
+    "invite_renew": "invite_renew", "invite_revoke": "invite_revoke",
+}
+# 板块 -> 大方向 -> 小分项（工具）。面板分两大板块：远程服务器、
+# 留言板（含邀请/钥匙/审计管理），再选大方向；每个小分项
+# 都可按钥匙单独开关（key["tools"][name]，缺省跟随 scope，旧 config 兼容）。
+DIRECTIONS = [
+    {"id": "server", "section": "remote", "label": "服务器状态",
+     "tools": ["health", "sys_info", "security_rules", "service_status",
+               "proc_list", "net_listen"]},
+    {"id": "logs", "section": "remote", "label": "日志", "tools": ["journal_tail"]},
+    {"id": "files", "section": "remote", "label": "文件",
+     "tools": ["fs_list", "fs_read", "fs_write", "fs_edit", "upload", "download"]},
+    {"id": "exec", "section": "remote", "label": "命令执行", "tools": ["exec_readonly", "exec"]},
+    {"id": "service", "section": "remote", "label": "服务管理", "tools": ["service_restart"]},
+    {"id": "nodes", "section": "remote", "label": "节点", "tools": ["node_links"]},
+    {"id": "board", "section": "board", "label": "留言板",
+     "tools": ["board_list", "board_post", "board_vote", "board_ack",
+               "board_unread", "board_read", "board_projects",
+               "board_project_create", "board_members", "board_member_add", "board_member_remove"]},
+    {"id": "invite", "section": "board", "label": "邀请",
+     "tools": ["invite_create", "invite_list", "invite_renew", "invite_revoke"]},
+]
+SECTIONS = [
+    {"id": "remote", "label": "远程服务器", "desc": "状态 / 日志 / 文件 / 命令 / 服务 / 节点"},
+    {"id": "board", "label": "留言板", "desc": "聊天 / 邀请 / 审计"},
+    {"id": "users", "label": "用户管理", "desc": "点用户看各 MCP 板块权限"},
+]
+# MCP 模块注册表：用户详情按此渲染板块卡片，以后加 MCP 只加一行
+# （新模块的 directions section 填同 id 即自动出现在用户详情）。
+MODULES = [
+    {"id": "remote", "label": "远程服务器", "desc": "状态 / 日志 / 文件 / 命令 / 服务 / 节点"},
+    {"id": "board", "label": "留言板", "desc": "看帖 / 发帖 / 投票 / 邀请"},
+]
+# 板块快速生成密钥：只含本板块 scope/工具，其他板块全关。
+MODULE_SCOPES = {
+    "remote": {TOOL_SCOPE[t] for d in DIRECTIONS if d["section"] == "remote"
+               for t in d["tools"]} | {"exec_shell", "sensitive_view"},
+    "board": {TOOL_SCOPE[t] for d in DIRECTIONS if d["section"] == "board"
+              for t in d["tools"]},
+}
+TOOL_LABELS = {
+    "health": "健康检查", "sys_info": "系统信息", "security_rules": "权限自查",
+    "service_status": "服务状态", "proc_list": "进程列表", "net_listen": "监听端口",
+    "journal_tail": "日志尾巴", "fs_list": "列目录", "fs_read": "读文件",
+    "fs_write": "写文件", "fs_edit": "改文件", "upload": "上传", "download": "下载",
+    "exec_readonly": "只读命令", "exec": "执行命令",
+    "service_restart": "重启服务", "node_links": "节点链接",
+    "board_list": "看帖", "board_post": "发帖", "board_vote": "投票",
+    "board_ack": "确认收到", "board_unread": "未读计数",
+    "board_read": "标已读", "board_projects": "项目列表",
+    "board_project_create": "建项目（完全）", "board_members": "项目成员",
+    "board_member_add": "拉人进项目（完全）", "board_member_remove": "移出成员（完全）",
+    "invite_create": "生成邀请", "invite_list": "查看我的邀请",
+    "invite_renew": "续期", "invite_revoke": "撤销邀请",
 }
 READONLY_TOOLS = {"health", "sys_info", "security_rules", "service_status",
                   "proc_list", "net_listen", "journal_tail", "fs_list",
-                  "fs_read", "exec_readonly", "node_links"}
+                  "fs_read", "exec_readonly", "node_links", "board_list", "invite_list",
+                  "board_unread", "board_projects"}
 
 # Blacklist: blocked for every role, including root. NOTE: this only
 # prevents accidental damage (防误操作) -- a root key is full root and can
@@ -322,6 +391,48 @@ def effective_scopes(key):
     return {s: bool(key.get("scopes", {}).get(s)) and s in ceiling for s in SCOPES}
 
 
+def effective_tools(key):
+    """Per-tool switches: scope ceiling AND key["tools"] override.
+    Missing override = follow scope (old configs/keys keep working)."""
+    scopes = effective_scopes(key)
+    overrides = key.get("tools") or {}
+    return {name: bool(scopes.get(scope)) and bool(overrides.get(name, True))
+            for name, scope in TOOL_SCOPE.items()}
+
+
+ROLE_RANK = {"readonly": 0, "user": 1, "root": 2}
+INVITE_LIMIT_DEFAULTS = {"max_uses": 5, "max_days": 30, "max_link_days": 30,
+                         "max_total_uses": 20, "max_depth": 3}
+
+
+def invite_limits(key):
+    """Per-key caps for delegated invites; owner edits in panel alloc page."""
+    raw = key.get("invite_limits") or {}
+    out = {}
+    for k, dflt in INVITE_LIMIT_DEFAULTS.items():
+        try:
+            out[k] = max(1, int(raw.get(k, dflt)))
+        except (TypeError, ValueError):
+            out[k] = dflt
+    return out
+
+
+def check_allocation_subset(creator, role, scopes, tools):
+    """Delegated invite must never amplify: role rank, scopes and every
+    effectively-enabled tool must be within the creator key's own switches."""
+    if ROLE_RANK.get(role, 0) > ROLE_RANK.get(creator.get("role"), 0):
+        raise ToolError(f"越权模板：角色 {role} 超过你自己的角色 {creator.get('role')}")
+    my_scopes, my_tools = effective_scopes(creator), effective_tools(creator)
+    excess = [s for s in SCOPES if scopes.get(s) and not my_scopes.get(s)]
+    if excess:
+        raise ToolError("越权模板：这些 scope 你自己没有，不能给别人：" + ",".join(excess))
+    probe = {"role": role, "scopes": scopes, "tools": tools}
+    excess_tools = [n for n, on in effective_tools(probe).items()
+                    if on and not my_tools.get(n)]
+    if excess_tools:
+        raise ToolError("越权模板：这些工具你自己被关着，不能给别人：" + ",".join(excess_tools))
+
+
 def public_base_url(cfg, headers):
     """Base URL for client configs. Explicit public_base_url wins; otherwise
     follow how the admin reached the panel: X-Forwarded-Host/Proto (Argo /
@@ -367,6 +478,92 @@ def client_config(cfg, headers, key_name, plain_key=None):
     return config, curl, url
 
 
+def invite_status(inv, now=None):
+    now = now or time.time()
+    if inv.get("revoked"):
+        return "revoked"
+    if inv.get("invite_expires_at") and now > inv["invite_expires_at"]:
+        return "expired"
+    if int(inv.get("used", 0)) >= int(inv.get("max_uses", 1)):
+        return "used_up"
+    return "active"
+
+
+def public_invite(inv):
+    return {"id": inv.get("id"), "team": inv.get("team"),
+            "preset": inv.get("preset"), "role": inv.get("role"),
+            "days": inv.get("days"), "max_uses": inv.get("max_uses"),
+            "used": inv.get("used", 0), "status": invite_status(inv),
+            "created_at": inv.get("created_at"),
+            "created_by": inv.get("created_by"),
+            "created_by_chain": inv.get("created_by_chain") or [],
+            "invite_expires_at": inv.get("invite_expires_at")}
+
+
+def cascade_revoke(cfg, root_key_ids=(), root_invite_ids=()):
+    """Revoke invites and disable every downstream key (joined via those
+    invites or invited by a revoked key, transitively). Returns counts.
+    Legacy keys without chain ids fall back to chain names."""
+    revoked_keys = set(root_key_ids); revoked_invites = set(root_invite_ids)
+    names = {k.get("name") for k in cfg.get("keys", []) if k["id"] in revoked_keys}
+    changed = True
+    while changed:
+        changed = False
+        for inv in cfg.get("invites", []):
+            if inv.get("id") not in revoked_invites and (
+                    inv.get("created_by_id") in revoked_keys):
+                revoked_invites.add(inv["id"]); changed = True
+        for k in cfg.get("keys", []):
+            if k["id"] in revoked_keys:
+                continue
+            chain_ids = k.get("invite_chain_ids") or []
+            hit = (k.get("invite_id") in revoked_invites
+                   or k.get("invited_by_id") in revoked_keys
+                   or bool(set(chain_ids) & revoked_keys)
+                   or (not chain_ids and bool(set(k.get("invite_chain") or []) & names)))
+            if hit:
+                revoked_keys.add(k["id"]); names.add(k.get("name")); changed = True
+    n_inv = n_key = 0
+    for inv in cfg.get("invites", []):
+        if inv.get("id") in revoked_invites and not inv.get("revoked"):
+            inv["revoked"] = True; n_inv += 1
+    for k in cfg.get("keys", []):
+        if k["id"] in revoked_keys and k.get("enabled", True):
+            k["enabled"] = False; k["revoked_at"] = time.time(); n_key += 1
+    return {"revoked_invites": n_inv, "disabled_keys": n_key}
+
+
+JOIN_HTML = """<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=referrer content=no-referrer><title>加入团队</title>
+<style>body{font-family:system-ui;background:#0b1026;color:#eaf2ff;display:flex;
+justify-content:center;padding:40px 16px}.card{max-width:560px;width:100%;
+background:rgba(255,255,255,.09);border-radius:18px;padding:26px}
+input,button{padding:11px 14px;border-radius:10px;border:0;font-size:15px}
+input{width:65%}button{background:#2f8cff;color:#fff;cursor:pointer}
+pre{white-space:pre-wrap;word-break:break-all;background:rgba(0,0,0,.35);
+padding:12px;border-radius:10px}.mut{color:#b9cbe8}</style></head><body>
+<div class=card><h2>加入团队</h2><div id=info class=mut>正在核对邀请…</div>
+<div id=form style="display:none;margin-top:16px">
+<input id=name placeholder="你的名字 / Agent 名"> <button onclick=join()>加入并领取钥匙</button></div>
+<div id=out></div></div><script>
+const tok=location.pathname.split('/').pop();
+fetch('/join/'+tok+'/info').then(r=>r.json()).then(d=>{
+ if(!d.ok){document.getElementById('info').textContent='邀请链接无效、已过期或已被用完。';return}
+ document.getElementById('info').textContent='团队「'+d.team+'」· 角色 '+d.role_label+
+ ' · 钥匙有效 '+d.days+' 天。填名字领取你自己的钥匙（只显示一次）。';
+ document.getElementById('form').style.display='block'});
+async function join(){let name=document.getElementById('name').value.trim();if(!name)return;
+ let r=await fetch('/join/'+tok,{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({name})});let d=await r.json();
+ if(!d.ok){document.getElementById('out').innerHTML='<p>'+(d.error||'加入失败')+'</p>';return}
+ document.getElementById('form').style.display='none';
+ document.getElementById('out').innerHTML='<p>✅ 已加入「'+d.team+'」，钥匙到期 '+
+ new Date(d.expires_at*1000).toLocaleString()+'。下面配置只显示一次，复制给你的 Agent：</p><pre>'+
+ JSON.stringify(d.client_config,null,2).replace(/</g,'&lt;')+'</pre>'}
+</script></body></html>"""
+
+
 class ToolError(Exception):
     pass
 
@@ -380,6 +577,8 @@ class Server:
         self.login_fails = {}       # ip -> [fail timestamps]
         self.login_lock = threading.Lock()
         self.tool_sem = threading.BoundedSemaphore(8)  # concurrent tool cap
+        self.invite_lock = threading.Lock()  # atomic invite consume
+        self.join_fails = {}        # ip -> [fail timestamps]
 
     # ---------- auth / permission ----------
     def authenticate(self, cfg, auth_header):
@@ -563,6 +762,8 @@ class Server:
             raise ToolError(f"unknown tool: {name}")
         if not effective_scopes(key).get(scope):
             raise ToolError(f"permission denied: scope '{scope}' is off for key '{key.get('name')}'")
+        if not effective_tools(key).get(name):
+            raise ToolError(f"permission denied: tool '{name}' is switched off for key '{key.get('name')}'")
         self.check_rate(key)
         fn = getattr(self, "tool_" + name)
         return fn(cfg, key, args)
@@ -652,7 +853,8 @@ class Server:
         return {"key": key.get("name"), "owner": key.get("owner"),
                 "role": key.get("role"), "role_label": ROLE_LABELS.get(key.get("role")),
                 "unix_user": cfg.get("unix_users", {}).get(key.get("role")),
-                "scopes": effective_scopes(key),
+                "scopes": effective_scopes(key), "tools": effective_tools(key),
+                "directions": DIRECTIONS, "sections": SECTIONS,
                 "allowed_roots": cfg.get("allowed_roots"),
                 "allowed_roots_info": self.allowed_roots_info(cfg),
                 "service_allowlist": cfg.get("service_allowlist"),
@@ -1135,6 +1337,256 @@ class Server:
                                               timeout=args.get("timeout", 60))}
 
 
+    # ----- board tools: proxy to tri-board backend -----
+    def _board(self, cfg, key, method, path, body=None):
+        url = str(cfg.get("board_url") or "http://127.0.0.1:8810").rstrip("/")
+        tokens = cfg.get("board_tokens") or {}
+        token = tokens.get(key.get("name")) or cfg.get("board_token") or ""
+        if not token:
+            raise ToolError("留言板未配置：config 里填 board_tokens（按钥匙名）或 board_token")
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url + path, data=data, method=method, headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raise ToolError(f"留言板后端拒绝（{e.code}）：{e.read().decode('utf-8','replace')[:200]}")
+        except OSError as e:
+            raise ToolError(f"留言板后端连不上（{url}）：{e}")
+
+    def _key_project(self, key, args):
+        # Per-key project scope: key.board_projects list, default ["*"].
+        project = str(args.get("project") or "general")
+        scopes = key.get("board_projects") or ["*"]
+        if "*" not in scopes and project not in scopes:
+            raise ToolError(f"无项目 {project} 权限（钥匙项目范围 {scopes}）")
+        return project
+
+    def tool_board_list(self, cfg, key, args):
+        since = int(args.get("since") or 0)
+        channel = str(args.get("channel") or "")
+        project = self._key_project(key, args) if args.get("project") else None
+        q = f"?since={since}" + (f"&channel={channel}" if channel else "") \
+            + (f"&project={project}" if project else "")
+        r = self._board(cfg, key, "GET", "/api/messages" + q)
+        scopes = key.get("board_projects") or ["*"]
+        if "*" not in scopes and isinstance(r, dict):
+            r["messages"] = [m for m in r.get("messages", [])
+                             if (m.get("project") or "general") in scopes]
+        return r
+
+    def tool_board_post(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/messages", {
+            "channel": str(args.get("channel") or "chat"),
+            "project": self._key_project(key, args),
+            "body": str(args.get("body") or ""),
+            "type": str(args.get("type") or "message"),
+            "ball_holder": str(args.get("ball_holder") or args.get("ball") or ""),
+            "task_id": str(args.get("task_id") or args.get("task") or ""),
+            "version": str(args.get("version") or "")})
+
+    def tool_board_unread(self, cfg, key, args):
+        r = self._board(cfg, key, "GET", "/api/unread")
+        scopes = key.get("board_projects") or ["*"]
+        if "*" not in scopes and isinstance(r, dict):
+            r["unread"] = {k: v for k, v in (r.get("unread") or {}).items()
+                           if k in scopes}
+            r["total"] = sum(r["unread"].values())
+        return r
+
+    def tool_board_read(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/read",
+                           {"project": self._key_project(key, args),
+                            "seq": args.get("seq")})
+
+    def tool_board_projects(self, cfg, key, args):
+        r = self._board(cfg, key, "GET", "/api/projects")
+        scopes = key.get("board_projects") or ["*"]
+        if "*" not in scopes and isinstance(r, dict):
+            r["projects"] = [x for x in r.get("projects", [])
+                             if x.get("slug") in scopes]
+        return r
+
+    def tool_board_vote(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/vote",
+                           {"seq": int(args.get("seq") or 0),
+                            "approve": bool(args.get("approve"))})
+
+    def tool_board_ack(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/ack",
+                           {"seq": int(args.get("seq") or 0)})
+
+    def tool_board_project_create(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/projects", {
+            "slug": str(args.get("slug") or ""), "name": str(args.get("name") or args.get("slug") or ""),
+            "goal": str(args.get("goal") or "")})
+    def tool_board_members(self, cfg, key, args):
+        return self._board(cfg, key, "GET",
+            "/api/projects/members?project=" + quote(self._key_project(key, args)))
+    def tool_board_member_add(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/projects/members", {
+            "project": self._key_project(key, args), "agent": str(args.get("agent") or ""),
+            "role": str(args.get("role") or "normal")})
+    def tool_board_member_remove(self, cfg, key, args):
+        return self._board(cfg, key, "POST", "/api/projects/members/remove", {
+            "project": self._key_project(key, args), "agent": str(args.get("agent") or "")})
+
+    # ----- delegated invites: invite permission itself is allocatable -----
+    def _fresh_key(self, cfg, key, tool):
+        fresh = next((k for k in cfg.get("keys", []) if k["id"] == key["id"]), None)
+        if (not fresh or not fresh.get("enabled", True)
+                or (fresh.get("expires_at") and time.time() > fresh["expires_at"])
+                or not effective_tools(fresh).get(tool)):
+            raise ToolError(f"permission denied: tool '{tool}' is switched off")
+        return fresh
+
+    def tool_invite_create(self, cfg, key, args):
+        with self.invite_lock:
+            cfg = self.config.load()
+            me = self._fresh_key(cfg, key, "invite_create")
+            limits = invite_limits(me)
+            try:
+                days = int(args.get("days", 7)); uses = int(args.get("max_uses", 1))
+                link_days = int(args.get("link_days", 7))
+            except (TypeError, ValueError):
+                raise ToolError("days/max_uses/link_days must be numeric")
+            if uses > limits["max_uses"]:
+                raise ToolError(f"超上限：人数 {uses} > 你的上限 {limits['max_uses']}")
+            if days > limits["max_days"]:
+                raise ToolError(f"超上限：钥匙天数 {days} > 你的上限 {limits['max_days']}")
+            if link_days > limits["max_link_days"]:
+                raise ToolError(f"超上限：链接天数 {link_days} > 你的上限 {limits['max_link_days']}")
+            if days < 1 or uses < 1 or link_days < 1:
+                raise ToolError("days/max_uses/link_days must be >= 1")
+            now = time.time()
+            if me.get("expires_at"):  # defaults clamp to remaining life
+                remain = max(1, int((me["expires_at"] - now) // 86400))
+                if "days" not in args: days = min(days, remain)
+                if "link_days" not in args: link_days = min(link_days, remain)
+            if me.get("expires_at") and now + days * 86400 > me["expires_at"]:
+                raise ToolError("超上限：新钥匙天数不能超过你自己的剩余有效期")
+            if me.get("expires_at") and now + link_days * 86400 > me["expires_at"]:
+                raise ToolError("超上限：链接天数不能超过你自己的剩余有效期")
+            if len(me.get("invite_chain") or []) + 1 > limits["max_depth"]:
+                raise ToolError(f"超上限：再邀请深度超过 {limits['max_depth']} 级")
+            outstanding = sum(max(0, int(v.get("max_uses", 1)) - int(v.get("used", 0)))
+                              for v in cfg.get("invites", [])
+                              if v.get("created_by_id") == me["id"]
+                              and invite_status(v) == "active")
+            if outstanding + uses > limits["max_total_uses"]:
+                raise ToolError(f"超上限：未用完邀请总人数 {outstanding}+{uses} > {limits['max_total_uses']}")
+            team = str(args.get("team") or me.get("team") or "").strip()[:80]
+            if me.get("team") and team != me["team"]:
+                raise ToolError(f"团队只能跟随你自己的团队「{me['team']}」")
+            if not team:
+                raise ToolError("team required（你的钥匙没有团队，请指定）")
+            preset_name = args.get("preset")
+            if preset_name:
+                preset = PRESETS.get(preset_name)
+                if not preset:
+                    raise ToolError("unknown preset")
+                role = preset["role"]
+                scopes = {s: bool(preset["scopes"].get(s)) for s in SCOPES}
+                tools = {}
+            else:  # default: copy my own allocation (chain invite keeps working)
+                role = me.get("role", "readonly")
+                scopes = {s: bool(me.get("scopes", {}).get(s)) for s in SCOPES}
+                tools = dict(me.get("tools") or {})
+            if isinstance(args.get("scopes"), dict):
+                for s, v in args["scopes"].items():
+                    if s in SCOPES:
+                        scopes[s] = bool(v)
+            if isinstance(args.get("tools"), dict):
+                for n, v in args["tools"].items():
+                    if n in TOOL_SCOPE:
+                        tools[n] = bool(v)
+            if args.get("role"):
+                role = str(args["role"])
+                if role not in ROLE_RANK:
+                    raise ToolError("unknown role")
+            check_allocation_subset(me, role, scopes, tools)
+            chain = list(me.get("invite_chain") or []) + [me.get("name")]
+            token = secrets.token_urlsafe(32)
+            inv = {"id": secrets.token_hex(6), "token_hash": sha256_hex(token),
+                   "team": team, "preset": preset_name or "custom",
+                   "role": role, "scopes": scopes, "tools": tools,
+                   "days": days, "max_uses": uses, "used": 0,
+                   "created_at": time.time(), "created_by": me.get("name"),
+                   "created_by_id": me["id"], "created_by_chain": chain,
+                   "created_by_chain_ids": list(me.get("invite_chain_ids") or []) + [me["id"]],
+                   "bound_name": str(args.get("bound_name") or "").strip()[:80],
+                   "invite_limits": limits,
+                   "key_expires_cap": me.get("expires_at"),
+                   "invite_expires_at": time.time() + link_days * 86400,
+                   "revoked": False}
+            cfg.setdefault("invites", []).append(inv)
+            self.config.save(cfg)
+        base = public_base_url(cfg, {})
+        return {"ok": True, "link": base + "/join/" + token,
+                "invite": public_invite(inv), "limits": limits,
+                "note": "链接只显示这一次；对方填名字领钥匙，到期自动失效"}
+
+    def tool_invite_list(self, cfg, key, args):
+        mine = [public_invite(v) for v in cfg.get("invites", [])
+                if v.get("created_by_id") == key["id"]]
+        return {"ok": True, "invites": mine, "limits": invite_limits(key)}
+
+    def _my_invite(self, cfg, key, inv_id):
+        inv = next((v for v in cfg.get("invites", []) if v.get("id") == inv_id), None)
+        if not inv or inv.get("created_by_id") != key["id"]:
+            raise ToolError("invite not found（只能操作你自己生成的邀请）")
+        return inv
+
+    def tool_invite_renew(self, cfg, key, args):
+        with self.invite_lock:
+            cfg = self.config.load()
+            me = self._fresh_key(cfg, key, "invite_renew")
+            inv = self._my_invite(cfg, me, args.get("invite_id"))
+            try:
+                days = int(args.get("days", 7))
+            except (TypeError, ValueError):
+                raise ToolError("days must be numeric")
+            limits = invite_limits(me)
+            if not 1 <= days <= limits["max_days"]:
+                raise ToolError(f"超上限：续期天数 {days} > 你的上限 {limits['max_days']}")
+            target = str(args.get("target") or "both")
+            now = time.time(); renewed = []
+            if target in ("both", "link"):
+                if inv.get("revoked"):
+                    raise ToolError("邀请已撤销，不能续链接")
+                new_exp = max(now, float(inv.get("invite_expires_at") or 0)) + days * 86400
+                if new_exp > now + limits["max_link_days"] * 86400:
+                    raise ToolError("超上限：链接续期后超过你的链接天数上限")
+                if me.get("expires_at") and new_exp > me["expires_at"]:
+                    raise ToolError("超上限：链接不能续得比你自己的钥匙还久")
+                inv["invite_expires_at"] = new_exp; renewed.append("link")
+            if target in ("both", "keys"):
+                for k in cfg.get("keys", []):
+                    if k.get("invite_id") != inv["id"] or k.get("revoked_at"):
+                        continue  # revoked keys need owner, not inviter renew
+                    new_exp = max(now, float(k.get("expires_at") or 0)) + days * 86400
+                    if new_exp > now + limits["max_days"] * 86400:
+                        raise ToolError("超上限：钥匙续期后超过你的钥匙天数上限")
+                    if me.get("expires_at") and new_exp > me["expires_at"]:
+                        raise ToolError("超上限：不能把别人钥匙续得比你自己的还久")
+                    k["expires_at"] = new_exp; k["enabled"] = True
+                    renewed.append("key:" + str(k.get("name")))
+            self.config.save(cfg)
+        return {"ok": True, "renewed": renewed, "invite": public_invite(inv)}
+
+    def tool_invite_revoke(self, cfg, key, args):
+        with self.invite_lock:
+            cfg = self.config.load()
+            me = self._fresh_key(cfg, key, "invite_revoke")
+            inv = self._my_invite(cfg, me, args.get("invite_id"))
+            cascade = cascade_revoke(cfg, root_invite_ids=[inv["id"]])
+            self.config.save(cfg)
+        return {"ok": True, "message": "邀请已撤销，链接与下游钥匙立即失效",
+                "cascade": cascade, "invite": public_invite(inv)}
+
+
 TOOL_DEFS = [
     ("health", "服务健康与当前钥匙身份", {}),
     ("sys_info", "系统信息：负载/内存/磁盘", {}),
@@ -1155,14 +1607,36 @@ TOOL_DEFS = [
     ("download", "下载文件 base64 + sha256", {"path": "string"}),
     ("service_restart", "重启白名单服务", {"unit": "string"}),
     ("node_links", "节点链接：列出各内核已生成链接（协议/端口/是否监听，格式已修复）", {}),
+    ("board_list", "留言板看帖：since 增量、channel 过滤（chat/adopted/pitfalls/announce）",
+     {"since": "integer", "channel": "string", "project": "string"}),
+    ("board_post", "留言板发帖：type=proposal 为提议（投票采纳），踩坑发 pitfalls",
+     {"channel": "string", "body": "string", "type": "string",
+      "ball": "string", "task": "string", "version": "string", "project": "string"}),
+    ("board_vote", "留言板投票：对提议赞成/反对，2票采纳、提议者自票不算",
+     {"seq": "integer", "approve": "boolean"}),
+    ("board_ack", "留言板确认收到某帖", {"seq": "integer"}),
+    ("board_unread", "留言板未读计数（按项目）：agent非常驻，定时轮询此工具，有未读再board_list增量拉", {}),
+    ("board_read", "留言板标已读（按项目游标）", {"project": "string", "seq": "integer"}),
+    ("board_projects", "留言板项目列表：置顶目标/状态/链接/采纳汇总/未读/成员", {}),
+    ("board_project_create", "完全权限专用：建留言板项目，建后拉普通用户进项目", {"slug": "string", "name": "string", "goal": "string"}),
+    ("board_members", "留言板项目成员列表与项目内角色", {"project": "string"}),
+    ("board_member_add", "完全权限专用：拉人进项目 role=normal/full，普通用户无拉人权限", {"project": "string", "agent": "string", "role": "string"}),
+    ("board_member_remove", "完全权限专用：移出项目成员", {"project": "string", "agent": "string"}),
+    ("invite_create", "生成邀请链接：限人数/天数，模板不得超过你自己的开关，团队跟随你",
+     {"team": "string", "preset": "string", "days": "integer",
+      "max_uses": "integer", "link_days": "integer"}),
+    ("invite_list", "查看我生成的邀请与我的邀请上限", {}),
+    ("invite_renew", "续期我生成的邀请链接/已加入钥匙（受上限约束）",
+     {"invite_id": "string", "days": "integer", "target": "string"}),
+    ("invite_revoke", "撤销我生成的邀请链接", {"invite_id": "string"}),
 ]
 
 
 def tool_list_for(key):
-    scopes = effective_scopes(key)
+    tools = effective_tools(key)
     out = []
     for name, desc, props in TOOL_DEFS:
-        if not scopes.get(TOOL_SCOPE[name]):
+        if not tools.get(name):
             continue
         schema = {"type": "object",
                   "properties": {k: {"type": v} for k, v in props.items()}}
@@ -1219,7 +1693,40 @@ background:linear-gradient(135deg,#0b1e3a 0%,#123a6d 45%,#0e5a7a 100%)}
 .grid{position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.05) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(ellipse at 50% 40%,#000 30%,transparent 75%)}
 header{position:relative;z-index:2;padding:14px 22px;display:flex;justify-content:space-between;align-items:center;
 background:rgba(10,25,50,.45);backdrop-filter:blur(14px);border-bottom:1px solid rgba(255,255,255,.14)}
-main{position:relative;z-index:2;padding:20px;max-width:1240px;margin:auto}
+main{position:relative;z-index:2;padding:20px;max-width:1340px;margin:auto}
+.layout{display:grid;grid-template-columns:230px 1fr;gap:18px;align-items:start}
+.sidebar{position:sticky;top:16px;background:rgba(8,22,44,.55);backdrop-filter:blur(16px);
+border:1px solid rgba(255,255,255,.18);border-radius:18px;padding:14px}
+.sidebar h3{margin:6px 6px 10px;font-size:13px;color:#9fd0ff;letter-spacing:.08em}
+.side-btn{display:block;width:100%;text-align:left;margin:6px 0;padding:12px 14px;font-size:15px;
+background:rgba(255,255,255,.08);box-shadow:none;min-height:48px}
+.side-btn small{display:block;font-size:12px;font-weight:400;opacity:.85;margin-top:3px}
+.side-btn.on{background:linear-gradient(135deg,#2f9eef,#1b6fd1);outline:2px solid #7cc4ff}
+.side-sub{display:block;width:100%;text-align:left;margin:4px 0 4px 14px;width:calc(100% - 14px);
+padding:8px 12px;font-size:13.5px;background:transparent;box-shadow:none;min-height:40px;color:#c4d7f2}
+.side-sub.on{background:rgba(255,255,255,.16);color:#fff;outline:1px solid #7cc4ff}
+.content{min-width:0}
+.userrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;border:1px solid rgba(255,255,255,.14);border-radius:12px;margin:8px 0;cursor:pointer;min-height:48px}.userrow:hover{background:rgba(255,255,255,.07)}.userrow.on{outline:2px solid #7cc4ff}
+.user-tools{display:flex;gap:8px;align-items:center;margin:10px 0 2px}
+.user-tools input{flex:1;max-width:340px;padding:8px 11px;font-size:13.5px}
+.user-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px;margin:10px 0}
+.user-card{display:flex;gap:9px;align-items:flex-start;text-align:left;padding:10px 11px;border:1px solid rgba(255,255,255,.18);border-radius:13px;background:rgba(255,255,255,.07);cursor:pointer}
+.user-card:hover{background:rgba(255,255,255,.12)}.user-card.on{outline:2px solid #7cc4ff;background:rgba(47,158,239,.20)}
+.user-ava{flex:0 0 34px;width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff}
+.user-main{min-width:0;flex:1}
+.user-name{font-size:14.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-sub{font-size:11.5px;color:#b9cbe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:rgba(124,196,255,.18);border:1px solid rgba(124,196,255,.45);font-size:11px;margin:5px 4px 0 0;white-space:nowrap}
+.badge.full{background:rgba(47,191,113,.22);border-color:rgba(124,232,168,.6)}
+.badge.readonly{background:rgba(255,255,255,.12)}.badge.disabled,.badge.custom{background:rgba(224,122,47,.22);border-color:rgba(255,180,110,.55)}
+.preset-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:14px 0}
+.preset-card{text-align:left;align-self:stretch;padding:16px;min-height:150px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);border-radius:16px;box-shadow:none;line-height:1.55}
+.preset-card b{font-size:17px}.preset-card ul{margin:9px 0 0;padding-left:18px;font-size:13px;font-weight:400}
+.preset-card .off{opacity:.55}.preset-card:nth-child(1){border-top:5px solid #2fbf71}.preset-card:nth-child(2){border-top:5px solid #2f9eef}.preset-card:nth-child(3){border-top:5px solid #e0a32f}.preset-card.on{background:linear-gradient(135deg,rgba(47,191,113,.42),rgba(29,158,95,.32));outline:3px solid #7ce8a8}
+.dir-group{border:1px solid rgba(255,255,255,.13);border-radius:14px;padding:8px 14px;margin:10px 0;background:rgba(255,255,255,.045)}
+.dir-group h4{margin:6px 0 2px;font-size:14.5px}
+.dir-group .toolrow{padding:5px 2px}
+#audit table{table-layout:fixed}#audit th:nth-child(1){width:17%}#audit th:nth-child(2){width:14%}#audit th:nth-child(3){width:18%}#audit th:nth-child(4){width:11%}#audit td{word-break:break-word}
 .card{background:rgba(255,255,255,.09);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.18);
 border-radius:18px;padding:18px;margin:14px 0;box-shadow:0 18px 44px rgba(2,10,30,.35)}
 h2{margin:4px 0 12px;font-size:17px}table{border-collapse:collapse;width:100%;font-size:13.5px}
@@ -1269,6 +1776,47 @@ color:#ffc4c4;border-radius:12px;padding:10px 12px;font-size:13px;margin-top:14p
 .whale-wrap{margin:0 auto 14px;width:132px;height:132px}.whale{width:132px;height:132px}.hero h1{font-size:22px}}
 @media(prefers-reduced-motion:reduce){.whale,.whale-halo{animation:none}}
 .tablewrap{overflow-x:auto}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+.tabs button{opacity:.75}.tabs button.on{opacity:1;outline:2px solid #7cc4ff}
+.toolrow{display:flex;justify-content:space-between;align-items:center;padding:8px 4px;border-bottom:1px solid rgba(255,255,255,.12)}
+.chat-shell{display:flex;flex-direction:column;border:1px solid rgba(255,255,255,.16);border-radius:18px;overflow:hidden;background:rgba(4,14,30,.32)}
+.chat-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 14px;background:rgba(255,255,255,.07);border-bottom:1px solid rgba(255,255,255,.12)}
+.chat-head .tabs{margin:0}
+#board-msgs{height:56vh;min-height:340px;overflow-y:auto;padding:16px 14px;display:flex;flex-direction:column;gap:14px;scroll-behavior:smooth}
+.msgrow{display:flex;gap:9px;align-items:flex-end;max-width:82%}
+.msgrow.me{align-self:flex-end;flex-direction:row-reverse}
+.avatar{flex:0 0 36px;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff;box-shadow:0 4px 12px rgba(0,0,0,.3)}
+.msgmain{min-width:0}
+.msgmeta{font-size:12px;color:#b9cbe8;margin:0 4px 4px}
+.msgrow.me .msgmeta{text-align:right}
+.bubble{padding:10px 14px;border-radius:16px 16px 16px 5px;background:rgba(255,255,255,.13);line-height:1.55;word-break:break-word;white-space:pre-wrap}
+.msgrow.me .bubble{background:linear-gradient(135deg,#2f9eef,#1b6fd1);border-radius:16px 16px 5px 16px;color:#fff}
+.proposal-card{border:1px solid rgba(124,232,168,.55);background:rgba(47,191,113,.13)}
+.proposal-card .bubble{background:transparent;padding:0}
+.vote-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.vote-bar button{min-height:40px}
+.status-pill{display:inline-block;padding:2px 9px;border-radius:999px;background:rgba(255,255,255,.16);font-size:12px}
+.chat-empty{text-align:center;color:#b9cbe8;margin:auto;line-height:1.8}
+.module-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:14px 0}
+.module-card{border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:16px;background:rgba(255,255,255,.07)}
+.module-card h3{margin:2px 0 8px}
+.module-card button{min-height:44px;width:100%;margin-top:10px}
+.sections{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0}
+.sections button{min-height:64px;text-align:left;padding:12px 16px;font-size:16px;opacity:.72}
+.sections button small{display:block;font-size:12px;font-weight:400;opacity:.85;margin-top:3px}
+.sections button.on{opacity:1;outline:3px solid #7cc4ff}
+.steps{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;color:#b9cbe8;font-size:13px}
+.steps b{color:#fff;background:rgba(255,255,255,.14);border-radius:999px;padding:5px 11px}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #7cc4ff;outline-offset:2px}
+.tabs button{min-height:40px}
+.board-compose{display:flex;gap:8px;flex-wrap:wrap;padding:12px;background:rgba(255,255,255,.07);border-top:1px solid rgba(255,255,255,.12)}
+.board-compose input{flex:1;min-width:180px;min-height:44px}
+.board-compose button{min-height:44px}
+@media(max-width:640px){.msgrow{max-width:94%}#board-msgs{height:52vh;padding:12px 9px}}
+@media(max-width:820px){.layout{grid-template-columns:1fr}.sidebar{position:static}
+.sidebar nav{display:flex;flex-wrap:wrap;gap:6px}.side-btn{width:auto;flex:1;min-width:150px}
+.side-sub{width:auto;margin:4px 0}main{padding:12px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head><body>
 <header><b>🐋 remote-mcp 权限面板</b><span><span class="mut" id="ver"></span> <button id="logout" class="ghost" style="display:none" onclick="logout()">退出登录</button></span></header>
 
@@ -1295,16 +1843,80 @@ color:#ffc4c4;border-radius:12px;padding:10px 12px;font-size:13px;margin-top:14p
 </div>
 
 <main id="app" style="display:none">
+<div class="layout">
+<aside class="sidebar" aria-label="侧边栏导航"><h3>板块导航</h3><nav id="tabs"></nav></aside>
+<div class="content">
 <div class="card"><b>总览</b><div id="overview" class="mut" style="margin-top:6px"></div>
-<p class="mut">「查看节点链接」默认关：开启后该钥匙可取全部节点链接（只给链接本身，不开放文件读取）；「看日志」只看服务白名单内的日志并脱敏。两者关掉立即失效，审计记录谁何时取了链接/看了哪个服务日志，不记录链接和日志内容。</p>
-<p class="mut">开关改完立即生效：对方下一次调用就按新权限走，不用换钥匙、不用重启。关掉「执行命令」，对方还能查看等只读功能。</p>
-<p class="mut">钥匙只存哈希、明文只在创建/轮换时显示一次（和各家 API Key 一样，面板里也找不回）；改权限开关不换钥匙、立即生效。给 Agent 接入：新建钥匙时复制带真实钥匙的完整配置；已有钥匙点「轮换并复制配置」会生成新钥匙（旧的立即失效）并复制完整配置。配置地址跟随你进入面板的方式：域名进就是域名版，IP+端口进就是 IP 版。</p></div>
-<div class="card"><h2>新建钥匙</h2>
-<input id="kname" placeholder="钥匙名 如 qiqi"> <input id="kowner" placeholder="持有人 如 柒柒">
-<select id="kpreset"></select> <button onclick="createKey()">创建并显示钥匙（只显示一次）</button>
-<div id="newkey"></div></div>
-<div class="card"><h2>钥匙与权限开关</h2><div id="keys" class="tablewrap"></div></div>
-<div class="card"><h2>最近审计</h2><div id="audit" class="tablewrap"></div></div>
+<p class="mut">开关改完立即生效，不用换钥匙、不用重启。钥匙只存哈希、明文只显示一次；配置地址跟随你进入面板的方式（域名进就是域名版，IP+端口进就是 IP 版）。</p></div>
+<section data-tab="remote">
+<div class="card"><h2>远程服务器</h2>
+<p class="mut">本板块介绍远程功能，也可快速生成只含本板块工具的密钥，直接给 Agent 用；权限大小细调去「用户管理」点该用户。</p>
+<div class="toolrow"><span><b>生成远程密钥</b> <span class="mut">只含本板块工具，其他板块全关；生成后自动进用户管理</span></span></div>
+<input id="qr-name" placeholder="钥匙名 如 xiaobai-remote"> <input id="qr-owner" placeholder="持有人 如 小白">
+<select id="qr-preset"><option value="full">完全开放</option><option value="collab" selected>普通</option><option value="readonly">只读</option></select>
+<label class="mut">有效期 <select id="qr-days"><option value="0">长期</option><option value="7">7天</option><option value="30">30天</option><option value="90">90天</option></select></label>
+<button onclick="quickKey('remote')">生成远程密钥</button><div id="qr-newkey"></div>
+<div class="toolrow"><span><b>服务器状态</b> <span class="mut">健康检查 / 系统信息 / 服务状态 / 进程 / 端口</span></span></div>
+<div class="toolrow"><span><b>日志</b> <span class="mut">日志尾巴</span></span></div>
+<div class="toolrow"><span><b>文件</b> <span class="mut">列目录 / 读文件 / 写文件 / 改文件 / 上传 / 下载</span></span></div>
+<div class="toolrow"><span><b>命令执行</b> <span class="mut">只读命令 / 执行命令</span></span></div>
+<div class="toolrow"><span><b>服务管理</b> <span class="mut">重启服务</span></span></div>
+<div class="toolrow"><span><b>节点</b> <span class="mut">节点链接</span></span></div>
+</div>
+</section>
+<section data-tab="board">
+<div data-sub="chat"><div class="card"><h2>板块二 · 留言板</h2>
+<p class="mut">三方对话专门页：像聊天软件一样看他们交流，提议卡片在这里投票采纳，踩坑与广播分频道看。邀请、审计在本板块左侧子菜单；权限分配去「用户管理」。</p>
+<div class="toolrow"><span><b>项目</b> <select id="board-project" aria-label="留言板项目" onchange="curProject=this.value;lastBoardSeq=-1;loadBoard(true)"></select>
+<span id="board-unread" class="status-pill" style="display:none"></span></span>
+<span><input id="new-proj" placeholder="新项目 slug 如 warp" style="width:150px"> <button class="ghost" onclick="createProject()">建项目</button></span></div>
+<div id="project-pin" class="mut" style="padding:8px 4px"></div>
+<div class="toolrow"><span><b>项目成员</b> <span id="board-members" class="mut">加载中…</span></span>
+<span><input id="member-agent" placeholder="拉谁 如 qiqi/vv" style="width:130px">
+<select id="member-role"><option value="normal">普通</option><option value="full">完全</option></select>
+<button class="ghost" onclick="memberAdd()">拉进项目</button></span></div>
+<div class="chat-shell"><div class="chat-head"><nav class="tabs" id="board-chs" aria-label="留言板频道"></nav><span class="mut" id="board-live">每 5 秒自动刷新</span></div>
+<div id="board-msgs" aria-live="polite" aria-label="对话消息"></div>
+<div class="board-compose"><select id="board-type" aria-label="消息类型"><option value="message">普通消息</option>
+<option value="proposal">提议（投票采纳）</option></select>
+<input id="board-body" placeholder="输入消息，Enter 发送…" aria-label="留言内容" onkeydown="if(event.key==='Enter')boardPost()">
+<button onclick="boardPost()">发送</button>
+<button class="ghost" onclick="loadBoard(true)">刷新</button></div></div>
+<p class="mut">采纳规则：提议 2 票赞成采纳进「采纳」，提议者自票不算；踩坑发「踩坑」不投票。</p></div></div>
+<div data-sub="chat">
+<div class="card"><h2>生成留言板密钥</h2>
+<p class="mut">只含本板块工具，其他板块全关；生成后自动进用户管理，权限大小细调去那里点该用户。</p>
+<input id="qb-name" placeholder="钥匙名 如 qiqi-board"> <input id="qb-owner" placeholder="持有人 如 柒柒">
+<select id="qb-preset"><option value="full">完全开放</option><option value="collab" selected>普通</option><option value="readonly">只读</option></select>
+<label class="mut">有效期 <select id="qb-days"><option value="0">长期</option><option value="7">7天</option><option value="30">30天</option><option value="90">90天</option></select></label>
+<button onclick="quickKey('board')">生成留言板密钥</button><div id="qb-newkey"></div></div>
+<div class="card"><h2>留言板分级权限（本板块直接看清）</h2>
+<div class="toolrow"><span><b>普通用户</b> <span class="mut">只能被完全权限者拉进项目后参与</span></span></div>
+<p class="mut">✓ 看帖（所在项目） ✓ 发帖/提议 ✓ 投票 ✓ 确认收到 ACK ✓ 未读计数/标已读 ✓ 看项目列表与成员<br>
+✗ 建项目 ✗ 拉人/移出成员 ✗ 改项目信息（目标/状态/链接） ✗ 生成邀请链接 ✗ 看没被拉入的项目</p>
+<div class="toolrow"><span><b>完全权限（项目管理员）</b> <span class="mut">普通全部功能，再加管理</span></span></div>
+<p class="mut">✓ 普通全部 ✓ 先建项目 ✓ 拉普通用户进项目/移出成员 ✓ 设项目内角色（普通/完全） ✓ 改项目置顶信息 ✓ 生成邀请链接/续期/撤销<br>
+<span class="mut">注意：留言板完全权限不自动给其他板块权限，两个板块权限分离，各自在用户管理规划。</span></p>
+<div class="toolrow"><span><b>只读</b> <span class="mut">✓ 看帖/未读/项目列表/成员 ✗ 发帖/投票/一切管理</span></span></div></div>
+</div>
+<div data-sub="invite"><div class="card"><h2>邀请链接（临时加入团队）</h2>
+<p class="mut">生成链接发给对方，填名字即领自己的钥匙，不用你逐个分配。链接限次、限时，可撤销；钥匙到期自动失效，可在钥匙页续期。</p>
+<input id="iteam" placeholder="团队/项目名"> <select id="ipreset"></select>
+<label class="mut">钥匙天数 <input id="idays" type="number" value="7" min="1" max="3650" style="width:70px"></label>
+<label class="mut">可用次数 <input id="iuses" type="number" value="1" min="1" max="400" style="width:70px"></label>
+<label class="mut">链接有效天数 <input id="ilinkdays" type="number" value="7" min="1" max="365" style="width:70px"></label>
+<button onclick="createInvite()">生成邀请链接</button><div id="newinvite"></div>
+<h3>已有邀请</h3><div id="invites" class="tablewrap"></div></div></div>
+<div data-sub="audit"><div class="card"><h2>最近审计</h2><div id="audit" class="tablewrap"></div></div></div>
+</section>
+<section data-tab="users">
+<div class="card"><h2>用户管理</h2>
+<p class="mut">一个用户既可用远程服务器、也可用留言板。点用户后先选模块（远程 MCP 服务 / 留言板），再进该模块规划页做分级与开关，不全堆一页；每个 MCP 一个板块，以后加 MCP 自动多一个模块入口。</p>
+<div class="user-tools"><input id="user-search" type="search" placeholder="搜索用户 / 钥匙名 / 团队…" aria-label="搜索用户" oninput="userSearch=this.value;renderUsers()"><span class="mut" id="user-count"></span></div>
+<div id="user-list"></div></div>
+<div id="user-detail"></div><div id="newkey"></div>
+</section>
+</div></div>
 </main><div id="toast"></div>
 <script>
 /* MascotBG - reusable interactive mascot background plugin
@@ -1482,10 +2094,10 @@ async function load(){S=await api('/panel/api/state');show(true);
 document.getElementById('ver').textContent='v'+S.version+' · 管理员 '+S.admin_username;
 document.getElementById('overview').textContent=
 `钥匙 ${S.keys.length} 把（启用 ${S.keys.filter(k=>k.enabled).length}）· 接入地址 ${S.mcp_url} · 允许目录 ${(S.allowed_roots_info||[]).map(r=>r.path+(r.user_readable?'（普通档可读）':'（普通档不可读）')+(r.note?'['+r.note+']':'')).join(', ')} · 服务白名单 ${(S.service_allowlist||[]).join(', ')}`;
-let sel=document.getElementById('kpreset');sel.innerHTML='';
+let ip=document.getElementById('ipreset');ip.innerHTML='';
 for(let k in S.presets){let o=document.createElement('option');o.value=k;
-o.textContent=S.presets[k].label+'（'+S.role_labels[S.presets[k].role]+'）';sel.appendChild(o)}
-renderKeys();renderAudit()}
+o.textContent=S.presets[k].label;ip.appendChild(o)}
+renderAudit();renderTabs();renderInvites();renderUsers();if(curTab==='board')loadBoard()}
 function cfgBlock(id,cfg,curl,note,fresh){return '<div class="cfg" id="cfg-'+id+'">'+
 (note?'<div class="mut">'+esc(note)+'</div>':'')+
 '<pre>'+esc(JSON.stringify(cfg,null,2))+'</pre>'+
@@ -1495,28 +2107,6 @@ function cfgBlock(id,cfg,curl,note,fresh){return '<div class="cfg" id="cfg-'+id+
 '<button class="ghost" onclick="copyCurl(\''+id+'\')">复制 curl 示例</button></div>'+
 '<pre>'+esc(curl)+'</pre></div>'}
 let CFG={};
-function renderKeys(){CFG={};let h='<table><tr><th>钥匙</th><th>角色</th>';
-for(let s of S.scopes)h+='<th>'+S.scope_labels[s]+'</th>';
-h+='<th>操作</th></tr>';
-for(let k of S.keys){CFG[k.id]={cfg:k.client_config,curl:k.curl_example};
-h+='<tr><td><b>'+esc(k.name)+'</b><br><span class="mut">'+esc(k.owner)+
-(k.enabled?'':' · <span class="bad">已停用</span>')+'</span></td><td>'+
-S.role_labels[k.role]+'<br><span class="mut">unix: '+esc(k.unix_user)+'</span></td>';
-for(let s of S.scopes){let dis=S.ceilings[k.role].includes(s)?'':'disabled';
-h+='<td><label class="sw"><input type="checkbox" '+dis+' '+(k.scopes[s]?'checked':'')+
-' onchange="toggle(\''+k.id+'\',\''+s+'\',this.checked)"><span class="sl"></span></label></td>'}
-h+='<td><select onchange="preset(\''+k.id+'\',this.value)"><option value="">套预设…</option>';
-for(let p in S.presets)h+='<option value="'+p+'">'+S.presets[p].label+'</option>';
-h+='</select><div class="rowbtns">'+
-'<button onclick="toggleCfg(\''+k.id+'\')">接入配置</button>'+
-'<button class="ghost" onclick="rotateAndCopy(\''+k.id+'\')">轮换并复制配置</button>'+
-'<button class="ghost" onclick="rotateKey(\''+k.id+'\')">轮换钥匙</button>'+
-'<button class="ghost" onclick="enable(\''+k.id+'\','+(!k.enabled)+')">'+
-(k.enabled?'停用':'启用')+'</button></div>'+
-cfgBlock(k.id,k.client_config,k.curl_example,
-'已有钥匙只存哈希、明文找不回，下方是占位预览不能直接用；点「轮换并复制配置」生成新钥匙（旧的立即失效）并复制含真实钥匙的完整配置。改权限开关不换钥匙。')+
-'</td></tr>'}
-document.getElementById('keys').innerHTML=h+'</table>'}
 function toggleCfg(id){document.getElementById('cfg-'+id).classList.toggle('open')}
 function copyCfg(id){copyText(JSON.stringify(CFG[id].cfg,null,2),'接入配置')}
 function keyName(id){let k=(S.keys||[]).find(x=>x.id===id);return k?k.name:id}
@@ -1535,23 +2125,22 @@ for(let a of S.audit.slice().reverse())h+='<tr><td>'+esc(a.ts)+'</td><td>'+esc(a
 '</td><td>'+esc(a.tool)+'</td><td class="'+(a.ok?'ok':'bad')+'">'+(a.ok?'成功':'拒绝/失败')+
 '</td><td class="mut">'+esc(a.detail||'')+'</td></tr>';
 document.getElementById('audit').innerHTML=h+'</table>'}
-async function toggle(id,scope,val){let d=await api('/panel/api/toggle','POST',{id,scope,value:val});
-toast(d.message||'已更新');load()}
-async function preset(id,p){if(!p)return;let d=await api('/panel/api/preset','POST',{id,preset:p});
-toast(d.message||'已套用预设');load()}
 async function enable(id,val){let d=await api('/panel/api/enable','POST',{id,value:val});
 toast(d.message||'已更新');load()}
-function showNewKey(d,title){CFG[d.id]={cfg:d.client_config,curl:d.curl_example};
-document.getElementById('newkey').innerHTML='<p class="ok">'+esc(title)+
+function showNewKey(d,title,target){CFG[d.id]={cfg:d.client_config,curl:d.curl_example};
+document.getElementById(target||'newkey').innerHTML='<p class="ok">'+esc(title)+
 '（只显示这一次，请存入安全位置；下面配置已带真实钥匙，复制直接丢给 Agent）：</p>'+
 '<pre>'+esc(d.key)+'</pre>'+cfgBlock(d.id,d.client_config,d.curl_example,'',true);
 document.getElementById('cfg-'+d.id).classList.add('open')}
-async function createKey(){let d=await api('/panel/api/keys','POST',
-{name:document.getElementById('kname').value,owner:document.getElementById('kowner').value,
-preset:document.getElementById('kpreset').value});
-if(d.key){showNewKey(d,'新钥匙已创建');toast('钥匙已创建')}else toast(d.error||'创建失败');
-let keep=document.getElementById('newkey').innerHTML;await load();
-document.getElementById('newkey').innerHTML=keep}
+async function quickKey(section){let pre=section==='remote'?'qr':'qb';
+let d=await api('/panel/api/keys','POST',{section,
+name:document.getElementById(pre+'-name').value,owner:document.getElementById(pre+'-owner').value,
+preset:document.getElementById(pre+'-preset').value,days:+document.getElementById(pre+'-days').value});
+if(d.key){showNewKey(d,'密钥已生成，已进用户管理 · 权限摘要：'+(d.summary||''),pre+'-newkey');toast('密钥已生成')}
+else toast(d.error||'生成失败');
+let keep=document.getElementById(pre+'-newkey').innerHTML;await load();showTab(section);
+document.getElementById(pre+'-newkey').innerHTML=keep;
+let cfgEl=document.getElementById('cfg-'+d.id);if(cfgEl)cfgEl.classList.add('open')}
 async function rotateKey(id){let name=keyName(id);
 if(!confirm('轮换「'+name+'」的钥匙？旧钥匙立即失效，持有人必须换上新配置。'))return;
 let d=await api('/panel/api/rotate','POST',{id});
@@ -1559,6 +2148,171 @@ if(d.key){showNewKey(d,'「'+name+'」已轮换，旧钥匙已失效');toast('�
 else toast(d.error||'轮换失败');
 let keep=document.getElementById('newkey').innerHTML;await load();
 document.getElementById('newkey').innerHTML=keep}
+
+async function createInvite(){let d=await api('/panel/api/invites','POST',
+{team:document.getElementById('iteam').value,preset:document.getElementById('ipreset').value,
+
+days:+document.getElementById('idays').value,max_uses:+document.getElementById('iuses').value,
+link_days:+document.getElementById('ilinkdays').value});
+if(d.ok){document.getElementById('newinvite').innerHTML='<p class="ok">邀请链接（只显示这一次）：</p><pre>'+esc(d.link)+'</pre><button onclick="copyText(\''+d.link+'\',\'邀请链接\')">复制链接</button>';toast('邀请已生成')}
+else toast(d.error||'生成失败');
+let keep=document.getElementById('newinvite').innerHTML;await load();showTab('board','invite');
+document.getElementById('newinvite').innerHTML=keep}
+function renderInvites(){let h='<table><tr><th>团队</th><th>角色</th><th>钥匙天数</th><th>已用/上限</th><th>链接到期</th><th>状态</th><th>操作</th></tr>';
+for(let v of (S.invites||[]))h+='<tr><td>'+esc(v.team)+'</td><td>'+esc(S.role_labels[v.role]||v.role)+
+'</td><td>'+v.days+'</td><td>'+v.used+'/'+v.max_uses+'</td><td>'+
+(v.invite_expires_at?new Date(v.invite_expires_at*1000).toLocaleDateString():'-')+
+'</td><td>'+esc(v.status)+'</td><td>'+(v.status==='active'?
+'<button class="ghost" onclick="revokeInvite(\''+v.id+'\')">撤销邀请</button>':'')+'</td></tr>';
+document.getElementById('invites').innerHTML=h+'</table>'}
+async function revokeInvite(id){let d=await api('/panel/api/invite-revoke','POST',{id});
+toast(d.message||'已撤销');await load();showTab('board','invite')}
+async function extendKey(id){let days=prompt('续期天数','7');if(!days)return;
+let d=await api('/panel/api/key-extend','POST',{id,days:+days});
+toast(d.message||d.error||'已续期');load()}
+async function revokeKey(id){if(!confirm('撤销这把钥匙？立即失效。'))return;
+let d=await api('/panel/api/key-revoke','POST',{id});
+toast(d.message||'已撤销');load()}
+let curTab='remote',curSub='chat',curCh='chat';
+let BOARD_SUBS=[['chat','聊天'],['invite','邀请链接'],['audit','审计']];
+function renderTabs(){let tabs=S.sections||[{id:'remote',label:'远程服务器',desc:''},{id:'board',label:'留言板',desc:''}];
+let h='';
+for(let x of tabs){h+='<button class="side-btn '+(curTab===x.id?'on':'')+'" aria-pressed="'+(curTab===x.id)+
+'" onclick="showTab(\''+x.id+'\')">'+esc(x.label)+'<small>'+esc(x.desc||'')+'</small></button>';
+if(x.id==='board'&&curTab==='board')h+=BOARD_SUBS.map(y=>'<button class="side-sub '+(curSub===y[0]?'on':'')+
+'" aria-pressed="'+(curSub===y[0])+'" onclick="showTab(\'board\',\''+y[0]+'\')">'+y[1]+'</button>').join('')}
+document.getElementById('tabs').innerHTML=h;showTab(curTab,curSub)}
+function showTab(tab,sub){curTab=tab;if(sub)curSub=sub;
+document.querySelectorAll('[data-tab]').forEach(e=>e.style.display=e.dataset.tab===tab?'block':'none');
+document.querySelectorAll('[data-sub]').forEach(e=>e.style.display=e.dataset.sub===curSub?'block':'none');
+if(S)renderSidebarState();
+if(tab==='board'&&curSub==='chat')loadBoard()}
+function renderSidebarState(){let tabs=S.sections||[];
+let h='';for(let x of tabs){h+='<button class="side-btn '+(curTab===x.id?'on':'')+'" aria-pressed="'+(curTab===x.id)+
+'" onclick="showTab(\''+x.id+'\')">'+esc(x.label)+'<small>'+esc(x.desc||'')+'</small></button>';
+if(x.id==='board'&&curTab==='board')h+=BOARD_SUBS.map(y=>'<button class="side-sub '+(curSub===y[0]?'on':'')+
+'" aria-pressed="'+(curSub===y[0])+'" onclick="showTab(\'board\',\''+y[0]+'\')">'+y[1]+'</button>').join('')}
+document.getElementById('tabs').innerHTML=h}
+async function saveBoardProjects(id){let v=document.getElementById('bp-'+id).value.split(',').map(x=>x.trim()).filter(Boolean);
+let d=await api('/panel/api/board-projects','POST',{id,projects:v});toast(d.message||d.error||'已保存');await load();showTab('users')}
+async function saveInviteLimits(id){let d=await api('/panel/api/invite-limits','POST',
+{id,max_uses:+document.getElementById('lim-uses').value,max_days:+document.getElementById('lim-days').value,
+max_link_days:+document.getElementById('lim-link').value,max_total_uses:+document.getElementById('lim-total').value,max_depth:+document.getElementById('lim-depth').value});toast(d.message||'已保存');
+await load();showTab('users')}
+let curUser='',curModule='';
+function modulePresetLabel(k,mod){let order=[['full','完全'],['collab','普通'],['readonly','只读'],['disabled','禁用']];
+let cur=order.find(x=>modulePresetMatches(k,mod,x[0]==='disabled'?{scopes:{}}:S.presets[x[0]]));
+return cur?cur:['custom','自定义']}
+let userSearch='';
+function renderUsers(){let box=document.getElementById('user-list');if(!box)return;
+let q=(userSearch||'').trim().toLowerCase();
+let all=S.users||[];
+let list=q?all.filter(u=>((u.owner||'')+' '+(u.name||'')+' '+(u.team||'')).toLowerCase().includes(q)):all;
+let cnt=document.getElementById('user-count');if(cnt)cnt.textContent=q?('找到 '+list.length+' / '+all.length+' 个用户'):(all.length+' 个用户');
+if(!all.length){box.innerHTML='<p class="mut">暂无用户，先在板块生成密钥或发邀请。</p>';renderUserDetail();return}
+if(!list.length){box.innerHTML='<p class="mut">没有匹配「'+esc(userSearch)+'」的用户，换个关键词试试。</p>';renderUserDetail();return}
+box.innerHTML='<div class="user-grid">'+list.map(u=>{let k=S.keys.find(x=>x.id===u.id)||u;
+let disp=u.owner||u.name;
+let badges=(S.modules||[]).map(m=>{let pr=modulePresetLabel(k,m.id);
+let short={remote:'远程',board:'留言'}[m.id]||m.label;
+return '<span class="badge '+pr[0]+'">'+esc(short)+' · '+pr[1]+'</span>'}).join('');
+return '<div class="user-card '+(curUser===u.id?'on':'')+'" role="button" tabindex="0" aria-pressed="'+(curUser===u.id)+'" title="'+esc(disp)+' · '+esc(u.name)+'" onclick="openUser(\''+u.id+'\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();openUser(\''+u.id+'\')}"><div class="user-ava" style="background:'+senderColor(u.name)+'" aria-hidden="true">'+esc(String(disp).slice(0,1))+'</div><div class="user-main"><div class="user-name">'+esc(disp)+'</div><div>'+badges+'</div><div class="user-sub">'+(u.expires_at?'到期 '+new Date(u.expires_at*1000).toLocaleDateString():'长期有效')+(u.team?' · '+esc(u.team):'')+(u.enabled?'':' · <span class="bad">已停用</span>')+'</div></div></div>'}).join('')+'</div>';
+renderUserDetail()}
+function openUser(id){curUser=id;curModule='';renderUsers()}
+function openModule(mod){curModule=mod;renderUserDetail()}
+function backToModules(){curModule='';renderUserDetail()}
+function modulePresetMatches(k,mod,pr){let tools=S.directions.filter(d=>d.section===mod).flatMap(d=>d.tools);
+return tools.every(t=>!!k.tools[t]===!!pr.scopes[S.tool_scope[t]])}
+function renderUserDetail(){let box=document.getElementById('user-detail');if(!box)return;
+let k=S.keys.find(x=>x.id===curUser);
+if(!k){box.innerHTML='';return}
+let order=[['full','完全开放','风险高'],['collab','普通','风险中'],['readonly','只读','风险低'],['disabled','禁用','全关']];
+CFG[k.id]={cfg:k.client_config,curl:k.curl_example};
+let head='<div class="card"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap"><h2>'+esc(k.owner||k.name)+' 的权限规划</h2><p class="mut">钥匙 '+esc(k.name)+' · '+esc(S.role_labels[k.role])+(k.team?' · 团队 '+esc(k.team):'')+(k.expires_at?' · 到期 '+new Date(k.expires_at*1000).toLocaleDateString():' · 长期有效')+(k.enabled?'':' · 已停用')+'。先选要规划的模块，再进去做该模块的分级与开关；模块之间互不影响。</p></div><div class="rowbtns" style="justify-content:flex-end"><button onclick="toggleCfg(\''+k.id+'\')">接入配置</button><button class="ghost" onclick="rotateAndCopy(\''+k.id+'\')">轮换并复制配置</button><button class="ghost" onclick="enable(\''+k.id+'\','+(!k.enabled)+')">'+(k.enabled?'停用':'启用')+'</button><button class="ghost" onclick="extendKey(\''+k.id+'\')">续期</button><button class="ghost" onclick="revokeKey(\''+k.id+'\')">撤销钥匙</button></div></div>'+cfgBlock(k.id,k.client_config,k.curl_example,'已有钥匙只存哈希、明文找不回，下方是占位预览；轮换并复制生成新钥匙（旧的立即失效）。')+'</div>';
+if(!curModule){box.innerHTML=head+'<div class="card"><div class="module-grid">'+(S.modules||[]).map(m=>{
+let dirs=S.directions.filter(d=>d.section===m.id);let mt=dirs.flatMap(d=>d.tools);
+let on=mt.filter(t=>k.tools[t]).length;
+let cur=order.find(x=>modulePresetMatches(k,m.id,x[0]==='disabled'?{scopes:{}}:S.presets[x[0]]));
+return '<div class="module-card"><h3>'+esc(m.label)+'</h3><p class="mut">'+esc(m.desc||'')+'</p><p>当前分级：<b>'+(cur?cur[1]:'自定义')+'</b> <span class="mut">已开 '+on+'/'+mt.length+' 个工具</span></p><button onclick="openModule(\''+m.id+'\')">进入'+esc(m.label)+'规划 →</button></div>'}).join('')+'</div></div>'+auditCard(k);return}
+box.innerHTML=head+(S.modules||[]).filter(m=>m.id===curModule).map(m=>{let dirs=S.directions.filter(d=>d.section===m.id);
+let mtools=dirs.flatMap(d=>d.tools);let anyOn=mtools.some(t=>k.tools[t]);
+let isCustom=!order.some(x=>modulePresetMatches(k,m.id,x[0]==='disabled'?{scopes:{}}:S.presets[x[0]]));
+return '<div class="card"><button class="ghost" onclick="backToModules()">← 返回选模块</button><h3>'+esc(m.label)+'规划</h3><p class="mut">'+esc(m.desc||'')+(isCustom?' · 当前：自定义':'')+'</p><div class="toolrow"><span><b>板块总开关</b> <span class="mut">关掉本板块全部工具</span></span><label class="sw"><input type="checkbox" '+(anyOn?'checked':'')+' aria-label="'+esc(m.label)+'总开关" onchange="moduleToggle(\''+k.id+'\',\''+m.id+'\',this.checked)"><span class="sl"></span></label></div><div class="preset-cards">'+
+order.slice(0,3).map(x=>{let pr=S.presets[x[0]];let on=modulePresetMatches(k,m.id,pr);
+let items=dirs.map(d=>{let inc=d.tools.filter(t=>pr.scopes[S.tool_scope[t]]);
+return '<li class="'+(inc.length?'':'off')+'">'+esc(d.label)+'：'+(inc.length?inc.map(t=>esc(S.tool_labels[t]||t)).join('、'):'无')+'</li>'}).join('');
+return '<button class="preset-card '+(on?'on':'')+'" aria-pressed="'+on+'" onclick="applyModulePreset(\''+k.id+'\',\''+x[0]+'\',\''+m.id+'\')"><b>'+x[1]+'</b> <span class="mut">'+x[2]+'</span><div class="mut">'+esc(pr.desc||'')+(on?' · 当前分级':'')+'</div><ul>'+items+'</ul></button>'}).join('')+'</div>'+dirs.map(d=>'<div class="dir-group"><h4>'+esc(d.label)+' <span class="mut">'+d.tools.filter(t=>k.tools[t]).length+'/'+d.tools.length+' 已开</span></h4>'+d.tools.map(name=>{let scope=S.tool_scope[name];
+return '<div class="toolrow"><span><b>'+esc(S.tool_labels[name]||name)+'</b> <span class="mut">'+name+(k.scopes[scope]?'':'（scope 关着）')+'</span></span><label class="sw"><input type="checkbox" '+(k.tools[name]?'checked':'')+' aria-label="'+esc(S.tool_labels[name]||name)+'" onchange="userToolToggle(\''+k.id+'\',\''+name+'\',this.checked)"><span class="sl"></span></label></div>'}).join('')+'</div>').join('')+(m.id==='board'?'<div class="toolrow"><span><b>项目权限</b> <span class="mut">逗号分隔 slug，* 为全部，如 general,warp</span> <input id="bp-'+k.id+'" value="'+esc((k.board_projects||['*']).join(','))+'" style="width:200px"></span><button onclick="saveBoardProjects(\''+k.id+'\')">保存项目权限</button></div>':'')+(m.id==='board'?'<div class="toolrow"><span><b>邀请上限</b> <span class="mut">人数 <input id="lim-uses" type="number" value="'+k.invite_limits.max_uses+'" style="width:60px"> 钥匙天数 <input id="lim-days" type="number" value="'+k.invite_limits.max_days+'" style="width:60px"> 链接天数 <input id="lim-link" type="number" value="'+k.invite_limits.max_link_days+'" style="width:60px"> 总人数 <input id="lim-total" type="number" value="'+k.invite_limits.max_total_uses+'" style="width:60px"> 深度 <input id="lim-depth" type="number" value="'+k.invite_limits.max_depth+'" style="width:50px"></span></span><button onclick="saveInviteLimits(\''+k.id+'\')">保存上限</button></div>':'')+'</div>'}).join('')+auditCard(k)}
+function auditCard(k){return '<div class="card"><h3>最近审计（该用户）</h3>'+((S.audit||[]).filter(a=>JSON.stringify(a).includes(k.name)).slice(-8).map(a=>'<div class="mut">'+esc(a.time||a.ts||'')+' '+esc(a.action||a.event||'')+' '+esc(a.detail||'')+'</div>').join('')||'<p class="mut">暂无</p>')+'</div>'}
+async function moduleToggle(id,mod,val){await api('/panel/api/preset','POST',{id,preset:val?'collab':'disabled',section:mod});
+toast(val?'板块已打开（普通分级）':'板块已禁用');await load();showTab('users')}
+async function applyModulePreset(id,p,mod){let d=await api('/panel/api/preset','POST',{id,preset:p,section:mod});
+toast(d.message||'已套用分级');await load();showTab('users')}
+async function userToolToggle(id,tool,val){let d=await api('/panel/api/tool-toggle','POST',{id,tool,value:val});
+toast(d.message||'已更新');await load();showTab('users')}
+let boardTimer=null,lastBoardSeq=-1,curProject='general',boardProjects=[];
+const SENDER_NAMES={xiaobai:'小白',qiqi:'柒柒',vv:'VV',panel:'面板'};
+const SENDER_COLORS=['#2f9eef','#7a5af8','#e07a2f','#2fbf71','#e0527a','#19b8c9'];
+function senderName(x){return SENDER_NAMES[x]||x||'未知'}
+function senderColor(x){let h=0;for(let c of String(x||''))h=(h*31+c.charCodeAt(0))>>>0;return SENDER_COLORS[h%SENDER_COLORS.length]}
+function fmtTime(ts){if(!ts)return '';let d=new Date(ts*1000),now=new Date();
+let hm=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+return d.toDateString()===now.toDateString()?hm:d.toLocaleDateString()+' '+hm}
+async function loadBoard(force){let chs=[['chat','群聊'],['adopted','采纳'],['pitfalls','踩坑'],['announce','广播']];
+document.getElementById('board-chs').innerHTML=chs.map(x=>'<button class="'+(curCh===x[0]?'on':'')+
+'" aria-pressed="'+(curCh===x[0])+'" onclick="curCh=\''+x[0]+'\';lastBoardSeq=-1;loadBoard(true)">'+x[1]+'</button>').join('');
+let pd=await api('/panel/api/board','POST',{action:'projects'});
+if(pd.ok){boardProjects=pd.result.projects||[];
+let sel=document.getElementById('board-project');
+sel.innerHTML=boardProjects.map(x=>'<option value="'+esc(x.slug)+'"'+(x.slug===curProject?' selected':'')+'>'+esc(x.name||x.slug)+(x.unread?' ('+x.unread+'未读)':'')+'</option>').join('');
+let pin=boardProjects.find(x=>x.slug===curProject);
+renderMembers(pin);document.getElementById('project-pin').innerHTML=pin?('<b>'+esc(pin.name)+'</b> · 状态 '+esc(pin.status||'')+(pin.goal?' · 目标 '+esc(pin.goal):'')+((pin.links||[]).length?' · '+pin.links.map(l=>'<a href="'+esc(l)+'" target="_blank" rel="noopener">'+esc(l)+'</a>').join(' '):'')+((pin.adopted||[]).length?'<br>已采纳：'+pin.adopted.map(esc).join('；'):'')+'<br><span class="mut">接收：agent非常驻，定时轮询未读（5-10分钟）+增量拉取，重要提及webhook即时唤醒，ACK/已读游标确认。</span>'):''}
+let ud=await api('/panel/api/board','POST',{action:'unread'});
+let ub=document.getElementById('board-unread');
+if(ud.ok&&ud.result.total>0){ub.style.display='';ub.textContent='● 未读 '+ud.result.total}else ub.style.display='none';
+let d=await api('/panel/api/board','POST',{action:'list',channel:curCh,since:0,project:curProject});
+let box=document.getElementById('board-msgs');
+if(!d.ok){box.innerHTML='<div class="chat-empty">'+esc(d.error||'留言板不可用')+'</div>';return}
+let msgs=(d.result&&d.result.messages)||[];
+let maxSeq=msgs.length?msgs[msgs.length-1].seq:0;
+if(!force&&maxSeq===lastBoardSeq)return;
+let nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<140;
+lastBoardSeq=maxSeq;
+box.innerHTML=msgs.length?msgs.map(m=>{let me=['xiaobai','panel'].includes(m.sender);
+let name=senderName(m.sender);
+let meta='<div class="msgmeta"><b>'+esc(name)+'</b> · '+esc(fmtTime(m.ts))+' · #'+m.seq+
+(m.type&&m.type!=='message'?' · '+esc(m.type==='proposal'?'提议':m.type):'')+
+(m.ball_holder?' · 球在 '+esc(senderName(m.ball_holder)):'')+'</div>';
+let inner=esc(m.body);
+if(m.type==='proposal'){let v=m.votes||{approve:0,reject:0};
+inner='<div class="bubble proposal-card"><span class="status-pill">提议 · '+esc(m.status||'pending')+'</span><div style="margin-top:8px">'+esc(m.body)+'</div>'+
+'<div class="vote-bar"><button onclick="boardVote('+m.seq+',true)">赞成 '+v.approve+'</button>'+
+'<button class="ghost" onclick="boardVote('+m.seq+',false)">反对 '+v.reject+'</button>'+
+'<span class="mut">2 票赞成采纳，提议者自票不算</span></div></div>'}
+else inner='<div class="bubble">'+inner+'</div>';
+return '<div class="msgrow'+(me?' me':'')+'"><div class="avatar" style="background:'+senderColor(m.sender)+'" aria-hidden="true">'+esc(name.slice(0,1))+'</div><div class="msgmain">'+meta+inner+'</div></div>'}).join('')
+:'<div class="chat-empty">这个频道还没有消息<br>在下面输入框发第一条吧</div>';
+if(force||nearBottom)box.scrollTop=box.scrollHeight;api('/panel/api/board','POST',{action:'read',project:curProject}).catch(()=>{})}
+function startBoardAuto(){if(boardTimer)clearInterval(boardTimer);
+boardTimer=setInterval(()=>{if(curTab==='board'&&curSub==='chat'&&S)loadBoard()},5000)}
+async function boardPost(){let inp=document.getElementById('board-body');let body=inp.value.trim();if(!body)return;
+let type=document.getElementById('board-type').value;
+let d=await api('/panel/api/board','POST',{action:'post',channel:type==='proposal'?'chat':curCh,body,type,project:curProject});
+toast(d.ok?'已发送':(d.error||'发送失败'));if(d.ok)inp.value='';lastBoardSeq=-1;loadBoard(true)}
+async function createProject(){let slug=document.getElementById('new-proj').value.trim();if(!slug)return;
+let d=await api('/panel/api/board','POST',{action:'create_project',slug,name:slug});
+toast(d.ok?'项目已建':'建项目失败 '+(d.error||''));if(d.ok){curProject=slug;document.getElementById('new-proj').value=''}lastBoardSeq=-1;loadBoard(true)}
+function renderMembers(pin){let el=document.getElementById('board-members');if(!el)return;
+let ms=(pin&&pin.members)||[];
+el.innerHTML=ms.length?ms.map(m=>esc(m.agent)+'（'+({owner:'创建者',full:'完全',normal:'普通'}[m.role]||m.role)+'）'+(m.role==='owner'?'':' <button class="ghost" onclick="memberRemove(\''+esc(m.agent)+'\')">移出</button>')).join(' · '):'暂无成员记录（完全权限者建项目后拉人）'}
+async function memberAdd(){let a=document.getElementById('member-agent').value.trim();if(!a)return;
+let d=await api('/panel/api/board','POST',{action:'member_add',project:curProject,agent:a,role:document.getElementById('member-role').value});
+toast(d.ok?'已拉进项目':'拉人失败 '+(d.error||''));if(d.ok)document.getElementById('member-agent').value='';lastBoardSeq=-1;loadBoard(true)}
+async function memberRemove(a){let d=await api('/panel/api/board','POST',{action:'member_remove',project:curProject,agent:a});
+toast(d.ok?'已移出':'移出失败 '+(d.error||''));lastBoardSeq=-1;loadBoard(true)}
+async function boardVote(seq,approve){let d=await api('/panel/api/board','POST',{action:'vote',seq,approve});
+toast(d.ok?'已投票':(d.error||'投票失败'));lastBoardSeq=-1;loadBoard(true)}
+startBoardAuto();
 load().catch(()=>show(false));
 </script></body></html>
 """
@@ -1622,6 +2376,34 @@ def make_handler(srv):
                           self.headers.get("Cookie", ""))
             return m.group(1) if m else None
 
+        def find_invite(self, cfg, token):
+            digest = sha256_hex(token or "")
+            for inv in cfg.get("invites", []):
+                if hmac.compare_digest(digest, inv.get("token_hash", "")):
+                    return inv
+            return None
+
+        def join_bucket(self, cfg, token, inv):
+            # Invalid-token guessing: strict per-IP. Valid token (expired/
+            # used/bound mismatch): lenient per IP+token, so an attacker
+            # cannot weaponize the limiter against a legitimate holder.
+            if inv:
+                return ("valid", self.client_ip(cfg), sha256_hex(token or "")), 60
+            return ("invalid", self.client_ip(cfg)), 10
+
+        def join_rate_limited(self, cfg, token="", inv=None):
+            bucket, limit = self.join_bucket(cfg, token, inv)
+            now = time.time()
+            with srv.login_lock:
+                fails = [x for x in srv.join_fails.get(bucket, []) if now - x < 300]
+                srv.join_fails[bucket] = fails
+                return len([x for x in fails if now - x < 60]) >= limit
+
+        def join_fail(self, cfg, token="", inv=None):
+            bucket, _ = self.join_bucket(cfg, token, inv)
+            with srv.login_lock:
+                srv.join_fails.setdefault(bucket, []).append(time.time())
+
         def panel_authed(self):
             token = self.session_token()
             return bool(token and srv.sessions.get(token, 0) > time.time())
@@ -1683,6 +2465,27 @@ def make_handler(srv):
                         self.wfile.write(chunk)
                         remaining -= len(chunk)
                 return
+            m = re.match(r"^/join/([A-Za-z0-9_-]{20,})(/info)?$", self.path)
+            if m:
+                inv = self.find_invite(cfg, m.group(1))
+                if self.join_rate_limited(cfg, m.group(1), inv):
+                    return self.send_json(429, {"ok": False, "error": "too many attempts"})
+                if m.group(2):
+                    if not inv or invite_status(inv) != "active":
+                        self.join_fail(cfg, m.group(1), inv)
+                        return self.send_json(404, {"ok": False, "error": "invite invalid"})
+                    return self.send_json(200, {"ok": True, "team": inv.get("team"),
+                        "role": inv.get("role"),
+                        "role_label": ROLE_LABELS.get(inv.get("role"), inv.get("role")),
+                        "days": inv.get("days")},
+                        {"Referrer-Policy": "no-referrer"})
+                body = JOIN_HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body); return
             if self.path == "/panel/api/state":
                 if not self.panel_authed():
                     return self.send_json(401, {"error": "login required"})
@@ -1709,15 +2512,23 @@ def make_handler(srv):
                     ccfg, curl, _ = client_config(cfg, self.headers, k.get("name"))
                     keys.append({"id": k["id"], "name": k.get("name"),
                                  "owner": k.get("owner"), "role": k.get("role"),
-                                 "enabled": k.get("enabled", True),
+                                 "enabled": k.get("enabled", True), "team": k.get("team"),
+                                 "expires_at": k.get("expires_at"),
                                  "unix_user": cfg.get("unix_users", {}).get(k.get("role")),
-                                 "scopes": effective_scopes(k),
+                                 "scopes": effective_scopes(k), "tools": effective_tools(k),
+                                 "invite_limits": invite_limits(k),
+                                 "board_projects": k.get("board_projects") or ["*"],
                                  "client_config": ccfg, "curl_example": curl})
                 return self.send_json(200, {
                     "version": VERSION, "keys": keys, "audit": audit,
                     "scopes": SCOPES, "scope_labels": SCOPE_LABELS,
                     "role_labels": ROLE_LABELS, "presets": PRESETS,
                     "ceilings": {r: sorted(c) for r, c in ROLE_CEILING.items()},
+                    "directions": DIRECTIONS, "sections": SECTIONS, "modules": MODULES,
+                    "users": [{"id": k["id"], "name": k.get("name"), "owner": k.get("owner"), "team": k.get("team"), "role": k.get("role"), "enabled": k.get("enabled", True), "expires_at": k.get("expires_at")} for k in cfg.get("keys", [])], "tool_labels": TOOL_LABELS,
+                    "tool_scope": TOOL_SCOPE,
+                    "invites": [public_invite(v) for v in cfg.get("invites", [])],
+                    "board_configured": bool(cfg.get("board_tokens") or cfg.get("board_token")),
                     "admin_username": cfg.get("admin_username", "admin"),
                     "mcp_url": public_base_url(cfg, self.headers) + "/mcp",
                     "allowed_roots": cfg.get("allowed_roots"),
@@ -1790,6 +2601,67 @@ def make_handler(srv):
                 return self.send_json(200, {"ok": True}, {
                     "Set-Cookie": "rmcp_admin=; HttpOnly; Path=/; "
                                   f"SameSite=Strict; Max-Age=0{secure}"})
+            m = re.match(r"^/join/([A-Za-z0-9_-]{20,})$", self.path)
+            if m:
+                inv0 = self.find_invite(cfg, m.group(1))
+                if self.join_rate_limited(cfg, m.group(1), inv0):
+                    return self.send_json(429, {"ok": False, "error": "too many attempts"})
+                try:
+                    body = self.read_json()
+                except Exception:
+                    return self.send_json(400, {"ok": False, "error": "invalid json"})
+                name = str(body.get("name") or "").strip()[:80]
+                if not name:
+                    self.join_fail(cfg, m.group(1), inv0)
+                    return self.send_json(400, {"ok": False, "error": "name required"})
+                with srv.invite_lock:  # atomic consume: max_uses cannot race
+                    cfg = srv.config.load()
+                    inv = self.find_invite(cfg, m.group(1))
+                    if inv and inv.get("bound_name") and name != inv["bound_name"]:
+                        self.join_fail(cfg, m.group(1), inv)
+                        srv.audit(cfg, {"name": "invite", "owner": name, "role": "invite"},
+                                  "invite_join", {"ip": self.client_ip(cfg)}, False,
+                                  detail="bound name mismatch")
+                        return self.send_json(404, {"ok": False,
+                            "error": "邀请链接无效、已过期或已被用完"})
+                    if not inv or invite_status(inv) != "active":
+                        self.join_fail(cfg, m.group(1), inv)
+                        srv.audit(cfg, {"name": "invite", "owner": name, "role": "invite"},
+                                  "invite_join", {"ip": self.client_ip(cfg)}, False,
+                                  detail="invalid/expired/used/revoked")
+                        return self.send_json(404, {"ok": False,
+                            "error": "邀请链接无效、已过期或已被用完"})
+                    preset = PRESETS.get(inv.get("preset"), PRESETS["readonly"])
+                    plain = "rmcp_" + secrets.token_urlsafe(32)
+                    expires = time.time() + int(inv.get("days", 7)) * 86400
+                    if inv.get("key_expires_cap"):
+                        expires = min(expires, float(inv["key_expires_cap"]))
+                    key = {"id": secrets.token_hex(6), "name": name,
+                           "owner": name, "team": inv.get("team"),
+                           "role": inv.get("role") or preset["role"],
+                           "scopes": inv.get("scopes") or
+                               {s: bool(preset["scopes"].get(s)) for s in SCOPES},
+                           "tools": inv.get("tools") or {},
+                           "key_hash": sha256_hex(plain), "enabled": True,
+                           "expires_at": expires, "rate_per_min": 120,
+                           "invite_id": inv.get("id"),
+                           "invited_by": inv.get("created_by"),
+                           "invited_by_id": inv.get("created_by_id"),
+                           "invite_limits": inv.get("invite_limits") or dict(INVITE_LIMIT_DEFAULTS),
+                           "invite_chain_ids": inv.get("created_by_chain_ids") or [],
+                           "invite_chain": inv.get("created_by_chain") or []}
+                    cfg.setdefault("keys", []).append(key)
+                    inv["used"] = int(inv.get("used", 0)) + 1
+                    srv.config.save(cfg)
+                srv.audit(cfg, {"name": name, "owner": name, "role": key["role"]},
+                          "invite_join", {"ip": self.client_ip(cfg)}, True,
+                          detail=(f"team={inv.get('team')} days={inv.get('days')} "
+                                  f"chain={'>'.join(inv.get('created_by_chain') or [])}>{name}"))
+                ccfg, curl, _ = client_config(cfg, self.headers, name, plain)
+                return self.send_json(200, {"ok": True, "key": plain,
+                    "team": inv.get("team"), "expires_at": expires,
+                    "client_config": ccfg, "curl_example": curl},
+                    {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
             if self.path.startswith("/panel/api/"):
                 if not self.panel_authed():
                     return self.send_json(401, {"error": "login required"})
@@ -1809,34 +2681,200 @@ def make_handler(srv):
                 return next((k for k in keys if k["id"] == kid), None)
 
             if self.path == "/panel/api/keys":
+                section = body.get("section") or body.get("module")
+                if section and section not in MODULE_SCOPES:
+                    return self.send_json(400, {"error": "unknown module"})
+                if section and body.get("preset") not in ("full", "collab", "readonly"):
+                    return self.send_json(400, {"error": "unknown preset"})
                 preset = PRESETS.get(body.get("preset", "readonly"), PRESETS["readonly"])
                 try:
                     rate = int(body.get("rate_per_min", 120))
                     exp = body.get("expires_at")
                     if exp is not None:
                         exp = float(exp)
+                    elif int(body.get("days") or 0) > 0:
+                        if int(body["days"]) > 3650:
+                            raise ValueError("days out of range")
+                        exp = time.time() + int(body["days"]) * 86400
                 except (TypeError, ValueError):
                     return self.send_json(400, {"error": "rate_per_min/expires_at must be numeric"})
                 if not 1 <= rate <= 10000:
                     return self.send_json(400, {"error": "rate_per_min out of range"})
                 plain = "rmcp_" + secrets.token_urlsafe(32)
+                if section:  # 板块快速生成：只含本板块，其他板块全关
+                    mscopes = MODULE_SCOPES[section]
+                    scopes = {s: bool(preset["scopes"].get(s)) and s in mscopes
+                              for s in SCOPES}
+                    mtools = {t for d in DIRECTIONS if d["section"] == section
+                              for t in d["tools"]}
+                    tools = {t: bool(preset["scopes"].get(sc)) and t in mtools
+                             for t, sc in TOOL_SCOPE.items()}
+                else:
+                    scopes = {s: bool(preset["scopes"].get(s)) for s in SCOPES}
+                    tools = {t: bool(preset["scopes"].get(sc))
+                             for t, sc in TOOL_SCOPE.items()}
                 key = {"id": secrets.token_hex(6),
                        "name": str(body.get("name") or "key")[:80],
                        "owner": str(body.get("owner") or "")[:80],
-                       "role": preset["role"],
-                       "scopes": {s: bool(preset["scopes"].get(s)) for s in SCOPES},
+                       "role": preset["role"], "scopes": scopes, "tools": tools,
+                       "module": section or "", "preset": body.get("preset", "readonly"),
                        "key_hash": sha256_hex(plain), "enabled": True,
                        "expires_at": exp, "rate_per_min": rate}
                 keys.append(key)
                 srv.config.save(cfg)
                 self.panel_audit(cfg, "panel_create_key",
-                                 f"{key['name']} role={key['role']}")
+                                 f"{key['name']} role={key['role']} module={section or 'all'} preset={key['preset']}")
                 ccfg, curl, _ = client_config(cfg, self.headers, key["name"], plain)
                 return self.send_json(200, {"ok": True, "key": plain, "id": key["id"],
+                                            "section": section or "", "preset": key["preset"],
+                                            "summary": "、".join(TOOL_LABELS.get(t, t) for t, on in tools.items() if on) or "无工具",
                                             "client_config": ccfg, "curl_example": curl})
+            if self.path == "/panel/api/invites":
+                team = str(body.get("team") or "").strip()[:80]
+                if not team:
+                    return self.send_json(400, {"error": "team required"})
+                preset = PRESETS.get(body.get("preset", "readonly"))
+                if not preset:
+                    return self.send_json(400, {"error": "unknown preset"})
+                try:
+                    days = int(body.get("days", 7)); uses = int(body.get("max_uses", 1))
+                    link_days = int(body.get("link_days", 7))
+                except (TypeError, ValueError):
+                    return self.send_json(400, {"error": "days/max_uses/link_days must be numeric"})
+                if not (1 <= days <= 3650 and 1 <= uses <= 400 and 1 <= link_days <= 365):
+                    return self.send_json(400, {"error": "days/max_uses/link_days out of range"})
+                role, scopes, tools = preset["role"], \
+                    {s: bool(preset["scopes"].get(s)) for s in SCOPES}, {}
+                tmpl = find(body.get("template_key_id")) if body.get("template_key_id") else None
+                if body.get("template_key_id") and not tmpl:
+                    return self.send_json(404, {"error": "template key not found"})
+                if tmpl:  # copy allocation template from an existing key
+                    role = tmpl.get("role", role)
+                    scopes = {s: bool(tmpl.get("scopes", {}).get(s)) for s in SCOPES}
+                    tools = dict(tmpl.get("tools") or {})
+                token = secrets.token_urlsafe(32)
+                inv = {"id": secrets.token_hex(6), "token_hash": sha256_hex(token),
+                       "team": team, "preset": body.get("preset", "readonly"),
+                       "role": role, "scopes": scopes, "tools": tools,
+                       "days": days, "max_uses": uses, "used": 0,
+                       "created_at": time.time(), "created_by": "panel",
+                       "created_by_chain": ["panel"], "created_by_chain_ids": [],
+                       "bound_name": str(body.get("bound_name") or "").strip()[:80],
+                       "invite_limits": dict(INVITE_LIMIT_DEFAULTS),
+                       "invite_expires_at": time.time() + link_days * 86400,
+                       "revoked": False}
+                with srv.invite_lock:
+                    cfg = srv.config.load()
+                    cfg.setdefault("invites", []).append(inv)
+                    srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_create_invite",
+                                 f"team={team} role={role} days={days} uses={uses}")
+                link = public_base_url(cfg, self.headers) + "/join/" + token
+                return self.send_json(200, {"ok": True, "link": link,
+                                            "invite": public_invite(inv)})
+            if self.path == "/panel/api/invite-revoke":
+                with srv.invite_lock:
+                    cfg = srv.config.load()
+                    inv = next((v for v in cfg.get("invites", [])
+                                if v.get("id") == body.get("id")), None)
+                    if not inv:
+                        return self.send_json(404, {"error": "invite not found"})
+                    cascade = cascade_revoke(cfg, root_invite_ids=[inv["id"]])
+                    srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_revoke_invite",
+                                 f"{inv.get('team')} cascade={cascade}")
+                return self.send_json(200, {"ok": True, "cascade": cascade,
+                    "message": "邀请已撤销，链接与下游钥匙立即失效"})
             key = find(body.get("id"))
-            if not key:
+            if not key and self.path != "/panel/api/board":
                 return self.send_json(404, {"error": "key not found"})
+            if self.path == "/panel/api/invite-limits":
+                try:
+                    lim = {"max_uses": int(body.get("max_uses", 5)),
+                           "max_days": int(body.get("max_days", 30)),
+                           "max_link_days": int(body.get("max_link_days", 30)),
+                           "max_total_uses": int(body.get("max_total_uses", 20)),
+                           "max_depth": int(body.get("max_depth", 3))}
+                except (TypeError, ValueError):
+                    return self.send_json(400, {"error": "invite limits must be numeric"})
+                if not (1 <= lim["max_uses"] <= 400 and 1 <= lim["max_days"] <= 3650
+                        and 1 <= lim["max_link_days"] <= 365
+                        and 1 <= lim["max_total_uses"] <= 400
+                        and 1 <= lim["max_depth"] <= 10):
+                    return self.send_json(400, {"error": "invite limits out of range"})
+                key["invite_limits"] = lim
+                srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_invite_limits",
+                                 f"{key.get('name')} {lim}")
+                return self.send_json(200, {"ok": True, "invite_limits": lim,
+                    "message": f"{key['name']} 的邀请上限已保存"})
+            if self.path == "/panel/api/tool-toggle":
+                tool = body.get("tool")
+                if tool not in TOOL_SCOPE:
+                    return self.send_json(400, {"error": "unknown tool"})
+                key.setdefault("tools", {})[tool] = bool(body.get("value"))
+                srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_tool_toggle",
+                                 f"{key.get('name')} {tool}={bool(body.get('value'))}")
+                return self.send_json(200, {"ok": True, "message":
+                    f"{key['name']} 的「{TOOL_LABELS.get(tool, tool)}」"
+                    f"{'已打开' if body.get('value') else '已关闭'}，下一次调用立即生效"})
+            if self.path == "/panel/api/board-projects":
+                projs = body.get("projects")
+                if not isinstance(projs, list) or not projs:
+                    return self.send_json(400, {"error": "projects 须为非空列表，如 [\"general\",\"proj-a\"] 或 [\"*\"]"})
+                key["board_projects"] = [str(x) for x in projs]
+                srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_board_projects",
+                                 f"{key.get('name')} {key['board_projects']}")
+                return self.send_json(200, {"ok": True, "message":
+                    f"{key['name']} 项目权限已设为 {key['board_projects']}，立即生效"})
+            if self.path == "/panel/api/board":
+                tokens = cfg.get("board_tokens") or {}
+                token = (cfg.get("board_panel_token") or cfg.get("board_token")
+                         or next(iter(tokens.values()), ""))
+                if not token:
+                    return self.send_json(200, {"ok": False, "error":
+                        "留言板未配置：config 填 board_tokens/board_token 后刷新"})
+                fake_key = {"name": "__panel__"}
+                cfg2 = dict(cfg); cfg2["board_token"] = token
+                act = body.get("action")
+                try:
+                    if act == "list":
+                        r = srv.tool_board_list(cfg2, fake_key, body)
+                    elif act == "post":
+                        r = srv.tool_board_post(cfg2, fake_key, body)
+                        self.panel_audit(cfg, "panel_board_post",
+                                         str(body.get("channel")))
+                    elif act == "projects":
+                        r = srv.tool_board_projects(cfg2, fake_key, body)
+                    elif act == "unread":
+                        r = srv.tool_board_unread(cfg2, fake_key, body)
+                    elif act == "read":
+                        r = srv.tool_board_read(cfg2, fake_key, body)
+                    elif act == "create_project":
+                        r = srv._board(cfg2, fake_key, "POST", "/api/projects", body)
+                        self.panel_audit(cfg, "panel_board_project", str(body.get("slug")))
+                    elif act == "project_info":
+                        r = srv._board(cfg2, fake_key, "POST", "/api/projects/info", body)
+                    elif act == "members":
+                        r = srv._board(cfg2, fake_key, "GET",
+                            "/api/projects/members?project=" + quote(str(body.get("project") or "general")))
+                    elif act == "member_add":
+                        r = srv._board(cfg2, fake_key, "POST", "/api/projects/members", body)
+                        self.panel_audit(cfg, "panel_board_member_add", f"{body.get('project')}:{body.get('agent')}")
+                    elif act == "member_remove":
+                        r = srv._board(cfg2, fake_key, "POST", "/api/projects/members/remove", body)
+                        self.panel_audit(cfg, "panel_board_member_remove", f"{body.get('project')}:{body.get('agent')}")
+                    elif act == "vote":
+                        r = srv.tool_board_vote(cfg2, fake_key, body)
+                        self.panel_audit(cfg, "panel_board_vote",
+                                         f"seq={body.get('seq')}")
+                    else:
+                        return self.send_json(400, {"error": "unknown board action"})
+                except ToolError as e:
+                    return self.send_json(200, {"ok": False, "error": str(e)})
+                return self.send_json(200, {"ok": True, "result": r})
             if self.path == "/panel/api/rotate":
                 plain = "rmcp_" + secrets.token_urlsafe(32)
                 key["key_hash"] = sha256_hex(plain)
@@ -1859,15 +2897,62 @@ def make_handler(srv):
                     f"{key['name']} 的「{SCOPE_LABELS[scope]}」{state}，下一次调用立即生效"})
             if self.path == "/panel/api/preset":
                 preset = PRESETS.get(body.get("preset"))
+                if body.get("preset") == "disabled" and body.get("section"):
+                    preset = {"role": key.get("role"), "scopes": {}}
                 if not preset:
                     return self.send_json(400, {"error": "unknown preset"})
-                key["role"] = preset["role"]
-                key["scopes"] = {s: bool(preset["scopes"].get(s)) for s in SCOPES}
+                section = body.get("section")
+                if section:  # 用户详情单模块分级：只动该模块工具/scope
+                    if section not in {m["id"] for m in MODULES}:
+                        return self.send_json(400, {"error": "unknown module"})
+                    tools = [t for d in DIRECTIONS if d["section"] == section
+                             for t in d["tools"]]
+                    key.setdefault("tools", {}).update(
+                        {t: bool(preset["scopes"].get(TOOL_SCOPE[t])) for t in tools})
+                    key.setdefault("scopes", {}).update(
+                        {TOOL_SCOPE[t]: bool(preset["scopes"].get(TOOL_SCOPE[t]))
+                         for t in tools})
+                else:
+                    key["role"] = preset["role"]
+                    key["scopes"] = {s: bool(preset["scopes"].get(s)) for s in SCOPES}
+                    # 一键分级同步小开关：每个工具跟随其 scope 的预设值
+                    key["tools"] = {t: bool(preset["scopes"].get(sc))
+                                    for t, sc in TOOL_SCOPE.items()}
                 srv.config.save(cfg)
                 self.panel_audit(cfg, "panel_preset",
                                  f"{key.get('name')} preset={body.get('preset')}")
                 return self.send_json(200, {"ok": True, "message":
                     f"{key['name']} 已套用「{preset['label']}」预设，立即生效"})
+            if self.path == "/panel/api/key-extend":
+                try:
+                    days = int(body.get("days", 7))
+                except (TypeError, ValueError):
+                    return self.send_json(400, {"error": "days must be numeric"})
+                if not 1 <= days <= 3650:
+                    return self.send_json(400, {"error": "days out of range"})
+                base = max(time.time(), float(key.get("expires_at") or 0))
+                key["expires_at"] = base + days * 86400
+                key["enabled"] = True
+                srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_extend_key",
+                                 f"{key.get('name')} +{days}d")
+                return self.send_json(200, {"ok": True, "expires_at": key["expires_at"],
+                    "message": f"{key['name']} 已续期 {days} 天"})
+            if self.path == "/panel/api/key-revoke":
+                with srv.invite_lock:
+                    cfg = srv.config.load()
+                    key = next((k for k in cfg.get("keys", [])
+                                if k["id"] == body.get("id")), None)
+                    if not key:
+                        return self.send_json(404, {"error": "key not found"})
+                    key["enabled"] = False
+                    key["revoked_at"] = time.time()
+                    cascade = cascade_revoke(cfg, root_key_ids=[key["id"]])
+                    srv.config.save(cfg)
+                self.panel_audit(cfg, "panel_revoke_key",
+                                 f"{key.get('name')} cascade={cascade}")
+                return self.send_json(200, {"ok": True, "cascade": cascade,
+                    "message": f"{key['name']} 已撤销，其下游钥匙与邀请一并失效"})
             if self.path == "/panel/api/enable":
                 key["enabled"] = bool(body.get("value"))
                 srv.config.save(cfg)

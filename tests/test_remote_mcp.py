@@ -425,7 +425,7 @@ class RemoteMcpV2Test(unittest.TestCase):
         # 1.0.0 formal baseline (seamless parallax, ex-2.1.4). The 2.1.5
         # click-interaction variant felt wrong to the user and was rolled
         # back 2026-12-31; it lives in deprecated/ and must not redeploy.
-        self.assertIn("1.0.4", html + open(
+        self.assertIn("2.2.1", html + open(
             os.path.join(os.path.dirname(__file__), "..", "bin",
                          "remote_mcp.py")).read())
 

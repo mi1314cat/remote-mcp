@@ -62,3 +62,14 @@ class InstallShGuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChooseBindTest(unittest.TestCase):
+    def test_interactive_bind_choice_present(self):
+        src = open(INSTALL, encoding="utf-8").read()
+        self.assertIn("请选择监听方式", src)
+        self.assertIn("仅本机 127.0.0.1（推荐", src)
+        self.assertIn("全部网卡 0.0.0.0", src)
+        # 环境变量已指定 / --yes / 已有 config 时不提问
+        self.assertIn('[ -n "$BIND_SET" ] && return 0', src)
+        self.assertIn('[ "$YES" = "1" ] && return 0', src)
