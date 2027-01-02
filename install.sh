@@ -497,28 +497,46 @@ do_panel_menu() {
     echo "面板需要交互终端；非交互请用 --install/--update/--status/--uninstall/--purge --yes" >&2
     return 2
   fi
-  local choice=""
+  local G="" R="" Y="" B="" N=""
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; B=$'\033[1m'; N=$'\033[0m'
+  fi
+  local choice="" yn=""
   while true; do
-    echo
-    echo "== remote-mcp 面板（${INSTALL_DIR}）=="
-    echo "1) 终端面板（状态/改密码/钥匙管理）"
-    echo "2) 更新（保留 config/钥匙/审计）"
-    echo "3) 查看状态"
-    echo "4) 重新启动服务"
-    echo "5) 卸载（保留数据）"
-    echo "6) purge 全删（二次确认）"
-    echo "0) 退出"
-    printf "选择: "
+    [ -t 1 ] && clear 2>/dev/null || true
+    echo "${G}  catmi.remote-mcp${N}"
+    echo "${B}  remote-mcp 管理面板${N}"
+    echo "${G}  ----------------------------------------------------${N}"
+    local st="未知"
+    st="$(systemctl is-active "$SERVICE" 2>/dev/null || echo 未运行)"
+    if [ "$st" = "active" ]; then echo "  服务状态   ${G}${st}${N}"; else echo "  服务状态   ${R}${st}${N}"; fi
+    echo "  安装目录   ${INSTALL_DIR}"
+    echo "  监听端口   ${PORT}（以 config.json 为准）"
+    echo "${G}  ----------------------------------------------------${N}"
+    echo "${G}  1)${N} 终端面板（状态/账号/改密码/钥匙管理）"
+    echo "${G}  2)${N} 更新（保留 config/钥匙/审计）"
+    echo "${G}  3)${N} 查看状态"
+    echo "${G}  4)${N} 重新启动服务"
+    echo "${G}  5)${N} 卸载（保留数据）"
+    echo "${G}  6)${N} purge 全删（二次确认）"
+    echo "${G}  0)${N} 退出"
+    printf "请输入选项 [0-6]: "
     IFS= read -r choice < "$tty_in" || return 0
     case "$choice" in
       1) do_terminal_panel ;;
       2) do_update ;;
-      3) do_status || true ;;
-      4) do_restart ;;
-      5) do_uninstall; return 0 ;;
+      3) do_status || true
+         printf "按回车键返回主菜单..."; IFS= read -r _ < "$tty_in" || return 0 ;;
+      4) printf "确认重启服务？(y/N, 回车=N): "
+         IFS= read -r yn < "$tty_in" || return 0
+         case "$yn" in y|Y|yes) do_restart ;; *) echo "已取消。" ;; esac ;;
+      5) printf "确认卸载（保留数据）？(y/N, 回车=N): "
+         IFS= read -r yn < "$tty_in" || return 0
+         case "$yn" in y|Y|yes) do_uninstall; return 0 ;; *) echo "已取消。" ;; esac ;;
       6) do_purge; return 0 ;;
-      0|"") return 0 ;;
-      *) echo "输入无效，请输入 0-6。" ;;
+      0) return 0 ;;
+      "") echo "${R}输入无效，请输入 0-6 的编号。${N}" ;;
+      *) echo "${R}输入无效：${choice}，请输入 0-6 的编号。${N}" ;;
     esac
   done
 }

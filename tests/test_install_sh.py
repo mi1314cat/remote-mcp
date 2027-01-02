@@ -78,7 +78,9 @@ class UnifiedEntryTest(unittest.TestCase):
         self.assertIn("安装完成，直接进入面板", src)
         self.assertIn("do_panel_menu\n", src)
         # 面板含终端面板入口
-        self.assertIn("终端面板（状态/改密码/钥匙管理）", src)
+        self.assertIn("终端面板（状态/账号/改密码/钥匙管理）", src)
+        self.assertIn("catmi.remote-mcp", src)  # catmi 面板风格 banner
+        self.assertIn("(y/N, 回车=N)", src)
         self.assertIn("rmcp_cli.py", src)
         # 非交互不挂起：--yes/无终端只安装
         self.assertIn('[ "$YES" = "1" ] || [ -z "$(panel_tty)" ]', src)
