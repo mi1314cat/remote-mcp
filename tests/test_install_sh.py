@@ -42,6 +42,16 @@ class InstallShGuardTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, d)
             self.assertIn("拒绝", r.stderr + r.stdout, d)
 
+    def test_bin_sha256_matches_local_bin(self):
+        # 防复发：bin 更新后 BIN_SHA256 未回填，一键安装必 die（2027-01-02 实测）
+        src = open(INSTALL, encoding="utf-8").read()
+        m = re.search(r'BIN_SHA256="([0-9a-f]{64})"', src)
+        self.assertIsNotNone(m, "BIN_SHA256 未回填")
+        digest = hashlib.sha256(
+            open(os.path.join(ROOT, "bin", "remote_mcp.py"), "rb").read()
+        ).hexdigest()
+        self.assertEqual(digest, m.group(1), "BIN_SHA256 与 bin 不一致")
+
     def test_asset_manifest_matches_local_assets(self):
         src = open(INSTALL, encoding="utf-8").read()
         entries = re.findall(

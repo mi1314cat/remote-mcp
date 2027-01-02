@@ -22,7 +22,7 @@ BIND_SET="${REMOTE_MCP_BIND:+1}"
 SERVICE="${REMOTE_MCP_SERVICE:-remote-mcp}"
 REPO_RAW="${REMOTE_MCP_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/remote-mcp/main}"
 # bin 代码完整性：发布时回填 bin/remote_mcp.py 的 sha256，拉取后强制校验
-BIN_SHA256="aef50ee149eb60fa531a164c905cf17b9a7d5a1ae187e935bd29a006bb82fe7e"
+BIN_SHA256="c818475fbc6cd70d0d8ad31a846f09ef2aff5189d2e497b798097db7dbc5efe8"
 YES=0
 CMD=""
 
