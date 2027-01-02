@@ -70,6 +70,24 @@ class InstallShGuardTest(unittest.TestCase):
                     self.assertTrue(os.path.exists(part), part)
 
 
+class UnifiedEntryTest(unittest.TestCase):
+    def test_no_arg_entry_logic(self):
+        src = open(INSTALL, encoding="utf-8").read()
+        # 未装→安装→进面板；已装→直进面板
+        self.assertIn('if [ ! -f "${INSTALL_DIR}/config.json" ]; then\n  do_install', src)
+        self.assertIn("安装完成，直接进入面板", src)
+        self.assertIn("do_panel_menu\n", src)
+        # 面板含终端面板入口
+        self.assertIn("终端面板（状态/改密码/钥匙管理）", src)
+        self.assertIn("rmcp_cli.py", src)
+        # 非交互不挂起：--yes/无终端只安装
+        self.assertIn('[ "$YES" = "1" ] || [ -z "$(panel_tty)" ]', src)
+        # 显式命令保持
+        for cmd in ["--install", "--update", "--status",
+                    "--uninstall", "--purge"]:
+            self.assertIn(cmd + ") do_", src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

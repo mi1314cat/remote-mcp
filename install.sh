@@ -3,7 +3,8 @@
 # 一键安装（复制粘贴一条命令）:
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/remote-mcp/main/install.sh)
 # 首次安装会让用户选择监听方式：仅本机 127.0.0.1（推荐，反代域名/隧道接入）
-# 或全部网卡 0.0.0.0（公网直连）。已安装时再跑同一条命令进管理菜单。
+# 或全部网卡 0.0.0.0（公网直连）。统一入口：无参运行时未安装则自动安装、
+# 安装完成直接进面板；已安装则识别后直接进面板，不再先问安装。
 # 非交互: bash install.sh --install|--update|--status|--uninstall|--purge --yes
 # 可覆盖环境变量:
 #   REMOTE_MCP_DIR=/root/catmi/remote-mcp   安装目录
@@ -29,7 +30,7 @@ CMD=""
 die() { echo "❌ $*" >&2; exit 1; }
 usage() {
   echo "用法: bash install.sh [--install|--update|--status|--uninstall|--purge] [--yes]"
-  echo "不带参数: 未安装则一键安装，已安装则进管理菜单。"
+  echo "不带参数: 未安装则一键安装后直接进面板，已安装则直接进面板。"
 }
 
 for arg in "$@"; do
@@ -474,6 +475,54 @@ do_restart() {
   echo "✅ 已重启并健康"
 }
 
+# 面板入口（统一入口核心）：终端面板 + 管理菜单循环。
+# stdin 是终端直接读；curl | bash 时改从 /dev/tty 读；无终端不挂起等待。
+panel_tty() {
+  if [ -t 0 ]; then echo "/dev/stdin"
+  elif (exec 3</dev/tty) 2>/dev/null; then echo "/dev/tty"
+  else echo ""; fi
+}
+
+do_terminal_panel() {
+  [ -f "${INSTALL_DIR}/bin/rmcp_cli.py" ] \
+    || die "终端面板文件缺失（${INSTALL_DIR}/bin/rmcp_cli.py），请先 --update 修复"
+  python3 "${INSTALL_DIR}/bin/rmcp_cli.py" \
+    --config "${INSTALL_DIR}/config.json"
+}
+
+do_panel_menu() {
+  need_root
+  local tty_in; tty_in="$(panel_tty)"
+  if [ -z "$tty_in" ]; then
+    echo "面板需要交互终端；非交互请用 --install/--update/--status/--uninstall/--purge --yes" >&2
+    return 2
+  fi
+  local choice=""
+  while true; do
+    echo
+    echo "== remote-mcp 面板（${INSTALL_DIR}）=="
+    echo "1) 终端面板（状态/改密码/钥匙管理）"
+    echo "2) 更新（保留 config/钥匙/审计）"
+    echo "3) 查看状态"
+    echo "4) 重新启动服务"
+    echo "5) 卸载（保留数据）"
+    echo "6) purge 全删（二次确认）"
+    echo "0) 退出"
+    printf "选择: "
+    IFS= read -r choice < "$tty_in" || return 0
+    case "$choice" in
+      1) do_terminal_panel ;;
+      2) do_update ;;
+      3) do_status || true ;;
+      4) do_restart ;;
+      5) do_uninstall; return 0 ;;
+      6) do_purge; return 0 ;;
+      0|"") return 0 ;;
+      *) echo "输入无效，请输入 0-6。" ;;
+    esac
+  done
+}
+
 if [ -n "$CMD" ]; then
   case "$CMD" in
     --install) do_install ;;
@@ -485,26 +534,15 @@ if [ -n "$CMD" ]; then
   exit $?
 fi
 
+# 无参统一入口：未安装→自动安装→直接进面板；已安装→直接进面板。
+# --yes 或无交互终端时只安装不进面板（大脚本非交互调用不挂起）。
 if [ ! -f "${INSTALL_DIR}/config.json" ]; then
-  do_install
-  exit $?
+  do_install || exit $?
+  if [ "$YES" = "1" ] || [ -z "$(panel_tty)" ]; then
+    echo "安装完成。进面板: 重跑本脚本（无参）或 rmcp-panel"
+    exit 0
+  fi
+  echo "安装完成，直接进入面板。"
 fi
-need_root
-[ -t 0 ] || { echo "管理菜单需要交互终端；非交互请用 --update/--status/--uninstall/--purge --yes" >&2; exit 2; }
-echo "remote-mcp 已安装（${INSTALL_DIR}）"
-echo "1) 更新（保留 config/钥匙/审计）"
-echo "2) 查看状态"
-echo "3) 重新启动服务"
-echo "4) 卸载（保留数据）"
-echo "5) purge 全删（二次确认）"
-echo "0) 退出"
-read -rp "选择: " choice
-case "$choice" in
-  1) do_update ;;
-  2) do_status ;;
-  3) do_restart ;;
-  4) do_uninstall ;;
-  5) do_purge ;;
-  0) exit 0 ;;
-  *) usage; exit 2 ;;
-esac
+do_panel_menu
+exit $?
